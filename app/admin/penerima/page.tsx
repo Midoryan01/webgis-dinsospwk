@@ -887,7 +887,6 @@ export default function PenerimaPage() {
                   <option value="sma">Memiliki SMA</option>
                   <option value="disabilitas">Memiliki Disabilitas</option>
                   <option value="lansia">Memiliki Lansia</option>
-                  <option value="ada">Memiliki Beban (Ada)</option>
                 </select>
               </div>
             </div>
