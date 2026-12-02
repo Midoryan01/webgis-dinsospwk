@@ -29,6 +29,9 @@ export interface LayerPanelProps {
   onChangeDesa:    (name: string, checked: boolean) => void;
   onChangeAllKec:  (checked: boolean) => void;
   onChangeAllDesa: (checked: boolean) => void;
+  /** Ganti seluruh set visible (dipakai untuk aksi massal pada hasil pencarian) */
+  onSetKecVisible:  (next: Set<string>) => void;
+  onSetDesaVisible: (next: Set<string>) => void;
 }
 
 // ─── Icons ────────────────────────────────────────────────────────────────────
@@ -152,13 +155,14 @@ interface CheckItem {
 }
 
 function CheckList({
-  items, visibleSet, onToggle, onToggleAll,
+  items, visibleSet, onToggle, onToggleAll, onSetVisible,
   filterText, isDark, emptyLabel,
 }: {
-  items:       CheckItem[];
-  visibleSet:  Set<string>;
-  onToggle:    (name: string, checked: boolean) => void;
-  onToggleAll: (checked: boolean) => void;
+  items:        CheckItem[];
+  visibleSet:   Set<string>;
+  onToggle:     (name: string, checked: boolean) => void;
+  onToggleAll:  (checked: boolean) => void;
+  onSetVisible: (next: Set<string>) => void;
   filterText:  string;
   isDark:      boolean;
   emptyLabel:  string;
@@ -176,11 +180,25 @@ function CheckList({
     [items, q],
   );
 
+  // Saat ada pencarian, master toggle hanya berlaku untuk hasil yang tampil
+  // (contoh: cari "purwakarta" → centang semua desa di Kec. Purwakarta saja).
+  const isFiltering  = q.length > 0;
+  const scope        = isFiltering ? filtered : items;
   // Hitung berdasarkan composite id agar akurat (bukan name yang bisa duplikat)
-  const checkedCount = items.filter(i => visibleSet.has(i.id)).length;
-  const total        = items.length;
+  const checkedCount = scope.filter(i => visibleSet.has(i.id)).length;
+  const total        = scope.length;
   const allChecked   = total > 0 && checkedCount === total;
   const someChecked  = checkedCount > 0 && checkedCount < total;
+
+  const handleMaster = (checked: boolean) => {
+    if (!isFiltering) return onToggleAll(checked);
+    const next = new Set(visibleSet);
+    filtered.forEach(i => (checked ? next.add(i.id) : next.delete(i.id)));
+    onSetVisible(next);
+  };
+
+  /** Tampilkan HANYA hasil pencarian, sembunyikan sisanya */
+  const handleOnly = () => onSetVisible(new Set(filtered.map(i => i.id)));
 
   return (
     <div style={{ padding: "4px 10px 10px" }}>
@@ -193,11 +211,26 @@ function CheckList({
       }}>
         <IndeterminateCheckbox
           checked={allChecked} indeterminate={someChecked}
-          onChange={onToggleAll} accentColor={accent}
+          onChange={handleMaster} accentColor={accent}
         />
         <span style={{ fontSize: 11.5, fontWeight: 700, color: P.text(isDark) }}>
-          Semua
+          {isFiltering ? "Semua hasil" : "Semua"}
         </span>
+        {isFiltering && filtered.length > 0 && (
+          <button
+            type="button"
+            onClick={e => { e.preventDefault(); handleOnly(); }}
+            title="Tampilkan hanya hasil pencarian, sembunyikan lainnya"
+            style={{
+              border: P.btnBorder(isDark), background: P.btnBg(isDark),
+              color: P.text(isDark), borderRadius: 5, padding: "1px 6px",
+              fontSize: 10, fontWeight: 600, cursor: "pointer",
+              fontFamily: "inherit",
+            }}
+          >
+            Hanya ini
+          </button>
+        )}
         <span style={{ marginLeft: "auto", fontSize: 10.5, color: P.textDim(isDark) }}>
           {checkedCount}/{total}
         </span>
@@ -268,6 +301,7 @@ function highlightMatch(text: string, q: string, color: string): React.ReactNode
 export default function LayerPanel({
   isDark, kecToDesa, kecVisible, desaVisible,
   onChangeKec, onChangeDesa, onChangeAllKec, onChangeAllDesa,
+  onSetKecVisible, onSetDesaVisible,
 }: LayerPanelProps) {
   const [panelOpen,  setPanelOpen]  = useState(true);
   const [kecOpen,    setKecOpen]    = useState(true);
@@ -359,6 +393,7 @@ export default function LayerPanel({
             <CheckList
               items={kecItems} visibleSet={kecVisible}
               onToggle={onChangeKec} onToggleAll={onChangeAllKec}
+              onSetVisible={onSetKecVisible}
               filterText={kecSearch} isDark={isDark}
               emptyLabel="Kecamatan tidak ditemukan"
             />
@@ -383,6 +418,7 @@ export default function LayerPanel({
             <CheckList
               items={desaItems} visibleSet={desaVisible}
               onToggle={onChangeDesa} onToggleAll={onChangeAllDesa}
+              onSetVisible={onSetDesaVisible}
               filterText={desaSearch} isDark={isDark}
               emptyLabel="Desa tidak ditemukan"
             />

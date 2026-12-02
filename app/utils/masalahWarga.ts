@@ -23,8 +23,11 @@ export function masalahWarga(
   w: { alamat: string; kategoriGraduasi: string } & Record<(typeof KOMPONEN_KEYS)[number], number>,
 ): string[] {
   const list: string[] = [];
-  if (isSemuaKomponenKosong(w)) list.push("Komponen kosong");
-  if (!KATEGORI_VALID.includes(w.kategoriGraduasi)) list.push("Graduasi kosong");
+  const komponenKosong = isSemuaKomponenKosong(w);
+  if (komponenKosong) list.push("Komponen kosong");
+  // Graduasi dihitung otomatis dari komponen, jadi kosong-nya sudah tercakup "Komponen kosong".
+  // Tetap dicek untuk data lama yang komponennya ada tapi kategorinya kosong.
+  if (!komponenKosong && !KATEGORI_VALID.includes(w.kategoriGraduasi)) list.push("Graduasi kosong");
   if (!w.alamat?.trim()) list.push("Alamat kosong");
   return list;
 }

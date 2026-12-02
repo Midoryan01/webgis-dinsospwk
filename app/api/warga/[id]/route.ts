@@ -5,6 +5,7 @@ import { verifyToken } from "@/lib/auth";
 import { hitungDanSimpanRekapDesa } from "@/lib/rekapGraduasi";
 import { getOrCreateDesaId } from "@/lib/wilayahDb";
 import { resolveWilayah } from "@/app/utils/wilayah";
+import { hitungKategoriGraduasi } from "@/app/utils/graduasi";
 
 const updateWargaSchema = z.object({
   nama: z.string().min(1, "Nama wajib diisi."),
@@ -17,7 +18,8 @@ const updateWargaSchema = z.object({
   sma: z.coerce.number().default(0),
   disabilitas: z.coerce.number().default(0),
   lansia: z.coerce.number().default(0),
-  kategoriGraduasi: z.enum(["Rendah", "Sedang", "Tinggi"]).default("Sedang"),
+  // Diabaikan — kategori dihitung otomatis dari komponen (hitungKategoriGraduasi)
+  kategoriGraduasi: z.string().optional(),
 });
 
 export async function PUT(
@@ -65,8 +67,8 @@ export async function PUT(
       sma,
       disabilitas,
       lansia,
-      kategoriGraduasi,
     } = parseResult.data;
+    const kategoriGraduasi = hitungKategoriGraduasi({ aud, sd, smp, sma, disabilitas, lansia });
 
     // Resolve Desa berdasarkan PASANGAN kecamatan + desa (PRD F4)
     const wilayah = resolveWilayah(kecamatan, desa);

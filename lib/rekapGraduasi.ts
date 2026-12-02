@@ -6,18 +6,9 @@
 // kategoriDominan, skorDominan) — BUKAN nama field versi sebelumnya.
 
 import { prisma } from "./prisma";
+import { rekapDariJumlah, type KategoriGraduasi } from "@/app/utils/rekapGraduasi";
 
-export type KategoriGraduasi = "Rendah" | "Sedang" | "Tinggi";
-
-// Mapping skor tetap — tidak disimpan sebagai field di tabel Warga.
-const SKOR_KATEGORI: Record<KategoriGraduasi, number> = {
-  Rendah: 0,
-  Sedang: 50,
-  Tinggi: 100,
-};
-
-// Urutan prioritas tie-break (index lebih besar = prioritas lebih tinggi)
-const PRIORITAS_TIE_BREAK: KategoriGraduasi[] = ["Rendah", "Sedang", "Tinggi"];
+export type { KategoriGraduasi };
 
 interface HasilRekap {
   desaId: number;
@@ -30,6 +21,7 @@ interface HasilRekap {
 
 /**
  * Menghitung rekap graduasi untuk satu Desa (tanpa menyimpan ke DB).
+ * Aturan dominan & tie-break ada di app/utils/rekapGraduasi.ts (dipakai bersama peta).
  */
 export async function hitungRekapDesa(desaId: number): Promise<HasilRekap> {
   const grouped = await prisma.warga.groupBy({
@@ -38,49 +30,20 @@ export async function hitungRekapDesa(desaId: number): Promise<HasilRekap> {
     _count: { kategoriGraduasi: true },
   });
 
-  const jumlah: Record<KategoriGraduasi, number> = { Rendah: 0, Sedang: 0, Tinggi: 0 };
-
+  const jumlah = { totalRendah: 0, totalSedang: 0, totalTinggi: 0 };
   for (const row of grouped) {
-    const kategori = row.kategoriGraduasi as KategoriGraduasi;
-    if (kategori in jumlah) {
-      jumlah[kategori] = row._count.kategoriGraduasi;
-    }
+    if (row.kategoriGraduasi === "Rendah") jumlah.totalRendah = row._count.kategoriGraduasi;
+    else if (row.kategoriGraduasi === "Sedang") jumlah.totalSedang = row._count.kategoriGraduasi;
+    else if (row.kategoriGraduasi === "Tinggi") jumlah.totalTinggi = row._count.kategoriGraduasi;
   }
 
-  const kategoriDominan = tentukanKategoriDominan(jumlah);
-  const skorDominan = kategoriDominan === "Tidak Ada Data" ? -1 : SKOR_KATEGORI[kategoriDominan];
-
+  const rekap = rekapDariJumlah(jumlah);
   return {
     desaId,
-    kategoriDominan,
-    skorDominan,
-    totalRendah: jumlah.Rendah,
-    totalSedang: jumlah.Sedang,
-    totalTinggi: jumlah.Tinggi,
+    kategoriDominan: rekap.kategoriDominan,
+    skorDominan: rekap.skorDominan,
+    ...jumlah,
   };
-}
-
-function tentukanKategoriDominan(
-  jumlah: Record<KategoriGraduasi, number>
-): KategoriGraduasi | "Tidak Ada Data" {
-  if (jumlah.Rendah === 0 && jumlah.Sedang === 0 && jumlah.Tinggi === 0) {
-    return "Tidak Ada Data";
-  }
-
-  let terpilih: KategoriGraduasi = "Rendah";
-
-  for (const kategori of PRIORITAS_TIE_BREAK) {
-    if (jumlah[kategori] > jumlah[terpilih]) {
-      terpilih = kategori;
-    } else if (
-      jumlah[kategori] === jumlah[terpilih] &&
-      SKOR_KATEGORI[kategori] > SKOR_KATEGORI[terpilih]
-    ) {
-      terpilih = kategori;
-    }
-  }
-
-  return terpilih;
 }
 
 /**

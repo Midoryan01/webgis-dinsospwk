@@ -7,8 +7,8 @@
 //   - PRD F4: pasangan Kecamatan + Desa harus ada di data master wilayah
 //     (app/data/wilayahMaster.json). Kecamatan/desa di luar master tidak dibuat otomatis.
 //  PERINGATAN (tetap disimpan, diberi highlight di tab Daftar):
-//   - Semua komponen PKH kosong/0, Alamat kosong.
-//   - Kategori Graduasi kosong/tidak dikenali → disimpan "" (tidak dihitung di rekap graduasi).
+//   - Semua komponen PKH kosong/0 (kategori graduasi jadi ""), Alamat kosong.
+//  Kategori Graduasi dihitung otomatis dengan rumus (hitungKategoriGraduasi).
 
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
@@ -16,10 +16,9 @@ import { verifyToken } from "@/lib/auth";
 import { hitungDanSimpanRekapDesa } from "@/lib/rekapGraduasi";
 import { getOrCreateDesaIds } from "@/lib/wilayahDb";
 import { resolveWilayah } from "@/app/utils/wilayah";
+import { hitungKategoriGraduasi } from "@/app/utils/graduasi";
 import { desaKey } from "@/app/utils/mapUtils";
 import type { Prisma } from "@prisma/client";
-
-const KATEGORI_VALID = ["Rendah", "Sedang", "Tinggi"];
 
 /** Susun pesan error "N baris ditolak karena ...: #1 NAMA, #2 NAMA, ..." */
 function pesanBarisDitolak(alasan: string, daftar: { baris: number; nama: string; detail?: string }[]) {
@@ -59,9 +58,9 @@ export async function POST(req: NextRequest) {
       sma: Number(row.sma) || 0,
       disabilitas: Number(row.disabilitas) || 0,
       lansia: Number(row.lansia) || 0,
-      // Hanya Rendah/Sedang/Tinggi yang diterima; selain itu disimpan kosong (PERINGATAN).
-      kategoriGraduasi: KATEGORI_VALID.includes(String(row.kategoriGraduasi)) ? String(row.kategoriGraduasi) : "",
-    }));
+    }))
+      // Kategori graduasi SELALU dihitung dengan rumus (app/utils/graduasi.ts), apa pun isi Excel.
+      .map((r) => ({ ...r, kategoriGraduasi: hitungKategoriGraduasi(r) as string }));
 
     // ── ERROR: nama wajib diisi
     const barisTanpaNama = rows

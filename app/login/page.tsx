@@ -29,7 +29,10 @@ export default function LoginPage() {
       if (!res.ok) {
         setError(data.error || "Login gagal. Silakan coba lagi.");
       } else {
-        router.push("/admin");
+        // Kembali ke halaman asal (?from=/map dsb.). Hanya path internal — cegah open redirect.
+        const from = new URLSearchParams(window.location.search).get("from");
+        const target = from && from.startsWith("/") && !from.startsWith("//") ? from : "/admin";
+        router.push(target);
         router.refresh();
       }
     } catch {

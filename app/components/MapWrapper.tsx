@@ -17,7 +17,9 @@ import L from "leaflet";
 import type { MetricType, Warga } from "@/app/types";
 import IndicatorControl from "@/app/components/IndicatorControl";
 import WargaTable       from "@/app/components/WargaTable";
+import type { RingkasanDesaAgregat, RingkasanKecamatan } from "@/app/utils/rekapGraduasi";
 import LayerPanel       from "@/app/components/map/LayerPanel";
+import MapLegend        from "@/app/components/map/MapLegend";
 import { useTheme }     from "@/app/components/map/useTheme";
 import { useDragResize } from "@/app/components/map/useDragResize";
 import { useGeoLayers }  from "@/app/components/map/useGeoLayers";
@@ -40,6 +42,9 @@ export default function MapWrapper() {
   const [metric, setMetric]                   = useState<MetricType>("graduasi");
   const [selectedWarga, setSelectedWarga]     = useState<Warga[]>([]);
   const [selectedWilayah, setSelectedWilayah] = useState<string | null>(null);
+  const [ringkasanKecamatan, setRingkasanKecamatan] = useState<RingkasanKecamatan | null>(null);
+  const [ringkasanDesa, setRingkasanDesa]     = useState<RingkasanDesaAgregat | null>(null);
+  const [isLoggedIn, setIsLoggedIn]           = useState(false);
   const [loadState, setLoadState]             = useState<"idle"|"loading"|"success"|"error">("idle");
   const [errorMessage, setErrorMessage]       = useState("");
   const [tableCollapsed, setTableCollapsed]   = useState(false);
@@ -103,6 +108,9 @@ export default function MapWrapper() {
     desaVisible,
     onSelectWilayah: setSelectedWilayah,
     onSelectWarga:   setSelectedWarga,
+    onSelectKecamatan: setRingkasanKecamatan,
+    onSelectDesa:    setRingkasanDesa,
+    onAuthState:     setIsLoggedIn,
     onLoadState:     setLoadState,
     onErrorMessage:  setErrorMessage,
     onKecToDesaReady: handleKecToDesaReady,
@@ -171,7 +179,14 @@ export default function MapWrapper() {
               onChangeDesa={handleChangeDesa}
               onChangeAllKec={handleChangeAllKec}
               onChangeAllDesa={handleChangeAllDesa}
+              onSetKecVisible={setKecVisible}
+              onSetDesaVisible={setDesaVisible}
             />
+          </div>
+
+          {/* Legenda — bottom left (kanan dipakai Layer Panel & atribusi Leaflet) */}
+          <div style={{ position: "absolute", bottom: 14, left: 14, zIndex: 1000 }}>
+            <MapLegend isDark={isDark} />
           </div>
 
           {/* Loading overlay */}
@@ -240,6 +255,9 @@ export default function MapWrapper() {
           <WargaTable
             selectedWilayah={selectedWilayah}
             selectedWarga={selectedWarga}
+            ringkasanKecamatan={ringkasanKecamatan}
+            ringkasanDesa={ringkasanDesa}
+            isLoggedIn={isLoggedIn}
             isCollapsed={tableCollapsed}
             onToggle={() => setTableCollapsed(v => !v)}
           />

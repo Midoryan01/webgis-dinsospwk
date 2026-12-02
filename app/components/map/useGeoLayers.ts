@@ -24,8 +24,31 @@ import {
   STROKE_KEC,
   STROKE_DESA,
 } from "@/app/utils/mapUtils";
-import { tooltipHtml } from "./tooltipHelper";
+import { tooltipHtml, type TooltipLine } from "./tooltipHelper";
+import {
+  buatRingkasanKecamatan,
+  formatDominan,
+  formatRincian,
+  komponenKosong,
+  REKAP_KOSONG,
+  type RekapGraduasi,
+  type RingkasanDesaAgregat,
+  type RingkasanKecamatan,
+} from "@/app/utils/rekapGraduasi";
+
 import { GEOJSON_KEC, GEOJSON_DESA } from "./constants";
+
+/**
+ * Baris tooltip sesuai metrik aktif.
+ * Graduasi: kategori dengan jumlah warga terbanyak + rincian per kategori
+ * (dihitung di app/utils/rekapGraduasi.ts lewat /api/map-data).
+ */
+function metricTooltipLines(stat: (RekapGraduasi & { jumlah: number }) | undefined, metric: MetricType): TooltipLine[] {
+  if (metric === "jumlah") return [{ normal: `Jumlah PKH: ${stat?.jumlah ?? 0} warga` }];
+  const lines: TooltipLine[] = [{ normal: `Graduasi Dominan: ${formatDominan(stat)}` }];
+  if (stat && stat.total > 0) lines.push({ normal: formatRincian(stat) });
+  return lines;
+}
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -37,6 +60,12 @@ export interface UseGeoLayersOptions {
   desaVisible:      Set<string>;
   onSelectWilayah:  (wilayah: string | null) => void;
   onSelectWarga:    (warga: Warga[]) => void;
+  /** Ringkasan kecamatan saat poligon kecamatan diklik; null saat desa diklik. */
+  onSelectKecamatan: (ringkasan: RingkasanKecamatan | null) => void;
+  /** Ringkasan agregat desa saat poligon desa diklik; null saat kecamatan diklik. */
+  onSelectDesa:     (ringkasan: RingkasanDesaAgregat | null) => void;
+  /** Apakah pengunjung sudah login (daftar nama warga hanya dikirim jika login). */
+  onAuthState:      (isLoggedIn: boolean) => void;
   onLoadState:      (s: LoadState) => void;
   onErrorMessage:   (m: string) => void;
   /** Terima mapping kecamatan→desa saat GeoJSON berhasil dimuat */
@@ -68,6 +97,9 @@ export function useGeoLayers({
   desaVisible,
   onSelectWilayah,
   onSelectWarga,
+  onSelectKecamatan,
+  onSelectDesa,
+  onAuthState,
   onLoadState,
   onErrorMessage,
   onKecToDesaReady,
@@ -109,6 +141,7 @@ export function useGeoLayers({
           setDesaStats(data.desaStats);
           setMasyarakat(data.masyarakat);
           masyarakatRef.current = data.masyarakat;
+          onAuthState(Boolean(data.isLoggedIn));
         }
       })
       .catch((err) => {
@@ -205,17 +238,9 @@ export function useGeoLayers({
         const name   = code ?? "Unknown";
         const statKey = normalizeWilayahName(code);
         const stat    = kecStats[statKey];
-        const v       = valueFor(stat, currentMetric);
-        const metLbl = currentMetric === "jumlah" ? "Jumlah PKH" : "Graduasi Dominan";
-        const vLbl   = currentMetric === "jumlah"
-          ? `${stat?.jumlah ?? 0} warga`
-          : (stat?.kategoriDominan === "Tidak Ada Data" || !stat || v < 0)
-            ? "Tidak ada data"
-            : `${stat?.kategoriDominan} (Skor: ${stat?.skorDominan})`;
-
         layer.bindTooltip(tooltipHtml([
           { bold:   `Kecamatan: ${name}` },
-          { normal: `${metLbl}: ${vLbl}` },
+          ...metricTooltipLines(stat, currentMetric),
         ]), { sticky: true, opacity: 1, className: "mw-tip" });
 
         layer.on("mouseover", () => {
@@ -232,6 +257,22 @@ export function useGeoLayers({
         });
         layer.on("click", () => {
           if (!kecVisibleRef.current.has(code)) return;
+          // Ringkasan kecamatan: semua desa di kecamatan ini (dari GeoJSON) + rekap graduasinya
+          const namaDesa = Array.from(new Set(
+            (desaGeo.features || [])
+              .map(df => df.properties as Record<string, string>)
+              .filter(dp => normalizeWilayahName(dp?.WADMKC) === statKey)
+              .map(dp => String(dp?.WADMKD ?? "").trim())
+              .filter(Boolean),
+          ));
+          onSelectKecamatan(buatRingkasanKecamatan(
+            name,
+            namaDesa,
+            d => desaStats[desaKey(code, d)],
+            // Total komponen dari agregat server (tanpa daftar warga — EVALUASI H2)
+            d => desaStats[desaKey(code, d)]?.komponen,
+          ));
+          onSelectDesa(null);
           onSelectWarga([]);
           onSelectWilayah(`Kecamatan ${name}`);
         });
@@ -267,18 +308,10 @@ export function useGeoLayers({
         const stat    = desaStats[statKey];
         // Composite key — HARUS sama persis dengan yang ada di desaVisibleRef
         const compositeKey = `${kecName}:${name}`;
-        const v       = valueFor(stat, currentMetric);
-        const metLbl  = currentMetric === "jumlah" ? "Jumlah PKH" : "Graduasi Dominan";
-        const vLbl    = currentMetric === "jumlah"
-          ? `${stat?.jumlah ?? 0} warga`
-          : (stat?.kategoriDominan === "Tidak Ada Data" || !stat || v < 0)
-            ? "Tidak ada data"
-            : `${stat?.kategoriDominan} (Skor: ${stat?.skorDominan})`;
-
         layer.bindTooltip(tooltipHtml([
           { bold:   `Desa: ${name}` },
           { normal: `Kec. ${kecName}` },
-          { normal: `${metLbl}: ${vLbl}` },
+          ...metricTooltipLines(stat, currentMetric),
         ]), { sticky: true, opacity: 1, className: "mw-tip" });
 
         layer.on("mouseover", () => {
@@ -297,6 +330,8 @@ export function useGeoLayers({
           if (!desaVisibleRef.current.has(compositeKey)) return;
           const currentMasyarakat = masyarakatRef.current;
           const wargaList = currentMasyarakat[statKey] ?? [];
+          onSelectKecamatan(null);
+          onSelectDesa({ rekap: stat ?? REKAP_KOSONG, komponen: stat?.komponen ?? komponenKosong() });
           onSelectWarga(wargaList);
           onSelectWilayah(`Desa/Kel. ${name}`);
         });
@@ -308,7 +343,7 @@ export function useGeoLayers({
     });
     desaLayerRef.current = desaLayer;
     desaLayer.addTo(map);
-  }, [mapRef, styleKec, styleDesa, onSelectWarga, onSelectWilayah, kecStats, desaStats, masyarakat]);
+  }, [mapRef, styleKec, styleDesa, onSelectWarga, onSelectWilayah, onSelectKecamatan, onSelectDesa, kecStats, desaStats, masyarakat]);
 
   // ── Re-style + fix pointer-events saat visibility berubah ────────────────
 
@@ -370,4 +405,3 @@ export function useGeoLayers({
     if (geoCacheRef.current) renderLayers(geoCacheRef.current, metric);
   }, [metric, renderLayers]);
 }
-

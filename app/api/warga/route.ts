@@ -5,6 +5,7 @@ import { verifyToken } from "@/lib/auth";
 import { hitungDanSimpanRekapDesa } from "@/lib/rekapGraduasi";
 import { getOrCreateDesaId } from "@/lib/wilayahDb";
 import { resolveWilayah } from "@/app/utils/wilayah";
+import { hitungKategoriGraduasi } from "@/app/utils/graduasi";
 
 const createWargaSchema = z.object({
   nama: z.string().min(1, "Nama wajib diisi."),
@@ -17,11 +18,19 @@ const createWargaSchema = z.object({
   sma: z.coerce.number().default(0),
   disabilitas: z.coerce.number().default(0),
   lansia: z.coerce.number().default(0),
-  kategoriGraduasi: z.enum(["Rendah", "Sedang", "Tinggi"]).default("Sedang"),
+  // Diabaikan — kategori dihitung otomatis dari komponen (hitungKategoriGraduasi)
+  kategoriGraduasi: z.string().optional(),
 });
 
 export async function GET(req: NextRequest) {
   try {
+    // Data warga (nama, alamat) adalah data pribadi → wajib login (EVALUASI H1).
+    const token = req.cookies.get("sig_session")?.value;
+    const session = token ? await verifyToken(token) : null;
+    if (!session) {
+      return NextResponse.json({ error: "Sesi tidak valid. Silakan login." }, { status: 401 });
+    }
+
     const { searchParams } = new URL(req.url);
     const pageParam = searchParams.get("page");
     const limitParam = searchParams.get("limit");
@@ -111,8 +120,8 @@ export async function POST(req: NextRequest) {
       sma,
       disabilitas,
       lansia,
-      kategoriGraduasi,
     } = parseResult.data;
+    const kategoriGraduasi = hitungKategoriGraduasi({ aud, sd, smp, sma, disabilitas, lansia });
 
     // Resolve Desa berdasarkan PASANGAN kecamatan + desa (PRD F4)
     const wilayah = resolveWilayah(kecamatan, desa);

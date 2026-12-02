@@ -102,20 +102,6 @@ export default function IndicatorControl({ metric, setMetric, isDark, onToggleTh
       {/* Body / Options */}
       <div style={{ padding: "6px 8px", display: "flex", flexDirection: "column", gap: 4 }}>
         <button
-          onClick={() => setMetric("jumlah")}
-          style={{
-            display: "flex", alignItems: "center",
-            width: "100%", padding: "7px 9px", borderRadius: 6,
-            background: metric === "jumlah" ? P.activeRow(isDark) : "transparent",
-            border: metric === "jumlah" ? P.activeBrd(isDark) : "1px solid transparent",
-            color: metric === "jumlah" ? P.activeText(isDark) : P.textDim(isDark),
-            cursor: "pointer", fontSize: 11.5, fontWeight: 500,
-            textAlign: "left", transition: "all 0.15s",
-          }}
-        >
-          Jumlah Penerima
-        </button>
-        <button
           onClick={() => setMetric("graduasi")}
           style={{
             display: "flex", alignItems: "center",

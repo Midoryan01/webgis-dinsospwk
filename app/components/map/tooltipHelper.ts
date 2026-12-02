@@ -19,7 +19,7 @@ export function tooltipHtml(lines: TooltipLine[]): string {
   const rows = lines
     .map(l => {
       if (l.bold)   return `<b style="display:block;margin-bottom:2px;color:var(--map-panel-text,#0d1f33)">${l.bold}</b>`;
-      if (l.normal) return `<span style="color:var(--map-panel-text-muted,#5e7289);font-size:11.5px">${l.normal}</span>`;
+      if (l.normal) return `<span style="display:block;color:var(--map-panel-text-muted,#5e7289);font-size:11.5px">${l.normal}</span>`;
       return "";
     })
     .join("");

@@ -7,6 +7,7 @@ import Pagination from "@/app/components/Pagination";
 import { KATEGORI_TEXT_COLOR } from "@/app/utils/komponenColors";
 import { resolveWilayah } from "@/app/utils/wilayah";
 import { KATEGORI_VALID, isSemuaKomponenKosong, masalahWarga } from "@/app/utils/masalahWarga";
+import { hitungKategoriGraduasi, type KomponenPKH } from "@/app/utils/graduasi";
 
 // ─── 1. Skema Validasi Zod untuk Import Warga ───────────────────────────────
 const wargaSchema = z.object({
@@ -36,23 +37,30 @@ const wargaSchema = z.object({
 
 type WargaInput = z.infer<typeof wargaSchema>;
 
-// ─── Dua tingkat validasi import ────────────────────────────────────────────
+// ─── Validasi import ────────────────────────────────────────────────────────
 // ERROR      → status INVALID, TIDAK bisa di-push (nama kosong, wilayah tidak cocok, angka salah).
-// PERINGATAN → status PERINGATAN, BOLEH di-push; setelah tersimpan diberi highlight di tab Daftar
-//              (komponen kosong, kategori graduasi kosong, alamat kosong).
+// PERINGATAN → status PERINGATAN, boleh di-push (dicentang manual); setelah tersimpan diberi
+//              highlight kuning di tab Daftar (komponen kosong, alamat kosong).
+// KOREKSI    → info saja (status tetap VALID): Kategori Graduasi SELALU dihitung dengan rumus
+//              (app/utils/graduasi.ts). Jika kolom Excel kosong/berbeda, nilainya diisi/dibetulkan
+//              dan baris diberi highlight biru.
 const KOMPONEN_KOSONG_ERROR = "Semua komponen PKH kosong (AUD, SD, SMP, SMA, Disabilitas, Lansia).";
-const GRADUASI_KOSONG_WARNING = "kategoriGraduasi: Kategori Graduasi kosong/tidak dikenali — akan disimpan kosong.";
 const ALAMAT_KOSONG_WARNING = "alamat: Alamat kosong.";
 const WILAYAH_ERROR_PREFIX = "wilayah: ";
+const KOREKSI_DIISI = "Diisi otomatis";
+const KOREKSI_DIGANTI = "Dikoreksi";
 
-/** Validasi satu baris import → ERROR (blokir) & PERINGATAN (boleh push). */
-function validateImportRow(raw: Record<string, unknown>): Pick<ParsedRow, "data" | "status" | "errors" | "warnings"> {
-  // Kategori di luar Rendah/Sedang/Tinggi diperlakukan sebagai kosong (PERINGATAN).
-  const kategoriRaw = String(raw.kategoriGraduasi ?? "");
-  const input: Record<string, unknown> = {
-    ...raw,
-    kategoriGraduasi: KATEGORI_VALID.includes(kategoriRaw) ? kategoriRaw : "",
-  };
+/**
+ * Validasi satu baris import.
+ * @param kategoriExcel isi asli kolom "Kategori GRADUASI" di Excel (untuk keterangan koreksi).
+ */
+function validateImportRow(
+  raw: Record<string, unknown>,
+  kategoriExcel: string,
+): Pick<ParsedRow, "data" | "status" | "errors" | "warnings" | "notes"> {
+  // Kategori graduasi selalu mengikuti rumus, apa pun isi Excel.
+  const kategoriRumus = hitungKategoriGraduasi(raw as unknown as KomponenPKH);
+  const input: Record<string, unknown> = { ...raw, kategoriGraduasi: kategoriRumus };
 
   const result = wargaSchema.safeParse(input);
   const errors = result.success
@@ -61,8 +69,17 @@ function validateImportRow(raw: Record<string, unknown>): Pick<ParsedRow, "data"
 
   const warnings: string[] = [];
   if (isSemuaKomponenKosong(input)) warnings.push(KOMPONEN_KOSONG_ERROR);
-  if (!input.kategoriGraduasi) warnings.push(GRADUASI_KOSONG_WARNING);
   if (!String(input.alamat ?? "").trim()) warnings.push(ALAMAT_KOSONG_WARNING);
+
+  // Keterangan koreksi graduasi (highlight biru)
+  const notes: string[] = [];
+  const excel = kategoriExcel.trim();
+  const excelNorm = KATEGORI_VALID.find(k => k.toLowerCase() === excel.toLowerCase()) ?? excel;
+  if (!excel) {
+    if (kategoriRumus) notes.push(`${KOREKSI_DIISI}: Graduasi kosong di Excel → ${kategoriRumus}`);
+  } else if (excelNorm !== kategoriRumus) {
+    notes.push(`${KOREKSI_DIGANTI}: Graduasi "${excel}" → ${kategoriRumus || "(kosong)"}`);
+  }
 
   // PRD F4: pasangan kecamatan + desa harus ada di data master wilayah
   const desaRaw = String(raw.desa ?? "").trim();
@@ -84,6 +101,7 @@ function validateImportRow(raw: Record<string, unknown>): Pick<ParsedRow, "data"
     status: errors.length > 0 ? "INVALID" : warnings.length > 0 ? "PERINGATAN" : "VALID",
     errors,
     warnings,
+    notes,
   };
 }
 
@@ -93,12 +111,42 @@ interface ParsedRow {
   /** VALID & PERINGATAN boleh di-push; INVALID tidak. */
   status: "VALID" | "PERINGATAN" | "INVALID";
   errors: string[];   // level ERROR (blokir)
-  warnings: string[]; // level PERINGATAN (boleh push)
+  warnings: string[]; // level PERINGATAN (boleh push, dicentang manual)
+  notes: string[];    // info koreksi graduasi otomatis (highlight biru)
+  kategoriExcel: string; // isi asli kolom Kategori GRADUASI di Excel
   acc: boolean;
 }
 
 /** Baris boleh di-ACC & di-push jika tidak punya ERROR. */
 const isPushable = (r: ParsedRow) => r.status !== "INVALID";
+
+/** Field read-only di form Tambah/Edit: kategori graduasi dihitung otomatis dari komponen. */
+function KategoriOtomatisField({ komponen }: { komponen: KomponenPKH }) {
+  const kategori = hitungKategoriGraduasi(komponen);
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "8px 12px", border: "1px dashed var(--border)", borderRadius: 8, background: "var(--surface-2)" }}>
+      <GraduasiBadge kategori={kategori} />
+      <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+        {kategori
+          ? "Dihitung dari komponen: AUD/SD → Rendah, SMP/Disabilitas → Sedang, SMA/Lansia → Tinggi"
+          : "Isi minimal satu komponen untuk menentukan kategori"}
+      </span>
+    </div>
+  );
+}
+
+/** Badge kategori graduasi (Rendah hijau · Sedang kuning/oranye · Tinggi merah · kosong "-"). */
+function GraduasiBadge({ kategori, otomatis = false }: { kategori: string; otomatis?: boolean }) {
+  const c = GRAD_COLOR[kategori as keyof typeof GRAD_COLOR] ?? { bg: "rgba(245, 158, 11, 0.18)", text: "#b45309" };
+  return (
+    <span
+      title={otomatis ? "Dihitung otomatis dari komponen" : undefined}
+      style={{ padding: "3px 6px", borderRadius: 4, fontSize: 11, fontWeight: 700, background: c.bg, color: c.text, whiteSpace: "nowrap" }}
+    >
+      {kategori || "-"}{otomatis ? " (otomatis)" : ""}
+    </span>
+  );
+}
 
 // Interface untuk data Warga dari database
 interface WargaDb {
@@ -158,6 +206,10 @@ function getNumCellStyle(
 
 export default function PenerimaPage() {
   const [activeTab, setActiveTab] = useState<"daftar" | "import">("daftar");
+  // Buka langsung tab Import dari tautan /admin/penerima?tab=import (Akses Cepat di dashboard)
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get("tab") === "import") setActiveTab("import");
+  }, []);
   const [wargaList, setWargaList] = useState<WargaDb[]>([]);
   const [selectedWargaIds, setSelectedWargaIds] = useState<Set<number>>(new Set());
   const [loading, setLoading] = useState(true);
@@ -250,7 +302,6 @@ export default function PenerimaPage() {
     if (!editForm.alamat.trim()) errs.alamat = "Alamat lengkap wajib diisi.";
     if (!editForm.kecamatan) errs.kecamatan = "Kecamatan wajib diisi.";
     if (!editForm.desa.trim()) errs.desa = "Desa/Kelurahan wajib diisi.";
-    if (!KATEGORI_VALID.includes(editForm.kategoriGraduasi)) errs.kategoriGraduasi = "Kategori Graduasi wajib dipilih.";
     if (Object.keys(errs).length > 0) {
       setEditFormErrors(errs);
       return;
@@ -261,7 +312,8 @@ export default function PenerimaPage() {
       const res = await fetch(`/api/warga/${editingWarga.id}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(editForm)
+        // Kategori graduasi selalu hasil rumus (server juga menghitung ulang)
+        body: JSON.stringify({ ...editForm, kategoriGraduasi: hitungKategoriGraduasi(editForm) })
       });
       const result = await res.json();
       if (res.ok) {
@@ -520,7 +572,7 @@ export default function PenerimaPage() {
 
   // Rincian alasan INVALID: jumlah baris per alasan (satu baris bisa punya >1 alasan).
   // Rincian alasan INVALID (errors) & PERINGATAN (warnings): jumlah baris per alasan.
-  const [invalidBreakdown, warningBreakdown] = useMemo(() => {
+  const [invalidBreakdown, warningBreakdown, koreksiBreakdown] = useMemo(() => {
     const LABEL: Record<string, string> = {
       nama: "Nama", alamat: "Alamat kosong", kecamatan: "Kecamatan", desa: "Desa",
       aud: "AUD", sd: "SD", smp: "SMP", sma: "SMA", disabilitas: "Disabilitas", lansia: "Lansia",
@@ -539,8 +591,10 @@ export default function PenerimaPage() {
     return [
       tally(r => (r.status === "INVALID" ? r.errors : [])),
       tally(r => (r.status === "PERINGATAN" ? r.warnings : [])),
+      tally(r => r.notes), // "Diisi otomatis" / "Dikoreksi"
     ];
   }, [importRows]);
+  const jumlahDikoreksi = useMemo(() => importRows.filter(r => r.notes.length > 0).length, [importRows]);
 
   useEffect(() => {
     setImportPage(1);
@@ -572,7 +626,7 @@ export default function PenerimaPage() {
           { key: ["sma", "sekolahmenengahatas"], label: "SMA" },
           { key: ["disabilitas", "cacat"], label: "DISABILITAS" },
           { key: ["lansia", "tua"], label: "LANSIA" },
-          { key: ["kategorigraduasi", "graduasi", "statusgraduasi", "kategorigraduasi"], label: "Kategori GRADUASI" },
+          // "Kategori GRADUASI" opsional — kategori selalu dihitung otomatis dengan rumus (app/utils/graduasi.ts)
         ];
         const normalize = (s: string) => s.toLowerCase().replace(/[\s_\-\.]/g, "");
         const rowKeys = Object.keys(firstRow).map(normalize);
@@ -587,34 +641,43 @@ export default function PenerimaPage() {
 
         // Map dan Validasi tiap baris
         const validated: ParsedRow[] = rawJson.map((row: any, idx) => {
-          const { data, status, errors, warnings } = validateImportRow(mapExcelRowToWarga(row));
+          const mapped = mapExcelRowToWarga(row);
+          const kategoriExcel = mapped.kategoriGraduasi;
+          const { data, status, errors, warnings, notes } = validateImportRow(mapped, kategoriExcel);
           return {
             index: idx,
             data,
             status,
             errors,
             warnings,
+            notes,
+            kategoriExcel,
             // Auto ACC hanya untuk VALID. PERINGATAN harus dicentang manual oleh operator
             // (tetap boleh di-push); INVALID tidak bisa dicentang sama sekali.
             acc: status === "VALID",
           };
         });
 
-        // Urutan: INVALID → PERINGATAN → VALID (urutan asli dipertahankan di tiap kelompok).
-        // Index disusun ulang karena index dipakai sebagai posisi array.
-        const rank = (r: ParsedRow) => (r.status === "INVALID" ? 0 : r.status === "PERINGATAN" ? 1 : 2);
+        // Urutan: INVALID → PERINGATAN → VALID dikoreksi → VALID (urutan asli dipertahankan
+        // di tiap kelompok). Index disusun ulang karena index dipakai sebagai posisi array.
+        const rank = (r: ParsedRow) =>
+          r.status === "INVALID" ? 0 : r.status === "PERINGATAN" ? 1 : r.notes.length > 0 ? 2 : 3;
         const parsed = [...validated]
           .sort((a, b) => rank(a) - rank(b))
           .map((r, i) => ({ ...r, index: i }));
         const jumlahInvalid = parsed.filter(r => r.status === "INVALID").length;
         const jumlahPeringatan = parsed.filter(r => r.status === "PERINGATAN").length;
+        const jumlahKoreksi = parsed.filter(r => r.notes.length > 0).length;
+        const infoKoreksi = jumlahKoreksi > 0 ? ` Graduasi ${jumlahKoreksi} baris diisi/dikoreksi otomatis (biru).` : "";
 
         setImportRows(parsed);
         if (jumlahInvalid > 0 || jumlahPeringatan > 0) {
           showToast(
             "error",
-            `Memuat ${parsed.length} baris: ${jumlahInvalid} INVALID (tidak bisa di-push), ${jumlahPeringatan} PERINGATAN (tetap bisa di-push). Ditampilkan paling atas.`,
+            `Memuat ${parsed.length} baris: ${jumlahInvalid} INVALID (tidak bisa di-push), ${jumlahPeringatan} PERINGATAN (dicentang manual).${infoKoreksi}`,
           );
+        } else if (jumlahKoreksi > 0) {
+          showToast("info", `Berhasil memuat ${parsed.length} baris.${infoKoreksi}`);
         } else {
           showToast("info", `Berhasil memuat ${parsed.length} baris dari Excel.`);
         }
@@ -650,12 +713,8 @@ export default function PenerimaPage() {
     // Ambil Kategori GRADUASI langsung dari Excel — JANGAN kalkulasi ulang
     // Header Excel: "Kategori GRADUASI" → normalize → "kategorigraduasi"
     const rawKatGrad = String(getVal(["Kategori GRADUASI", "kategoriGraduasi", "graduasi", "statusgraduasi"], "")).trim();
-    const lowerKat = rawKatGrad.toLowerCase();
-    let katGrad: string;
-    if (lowerKat === "rendah") katGrad = "Rendah";
-    else if (lowerKat === "sedang") katGrad = "Sedang";
-    else if (lowerKat === "tinggi") katGrad = "Tinggi";
-    else katGrad = ""; // Biarkan kosong agar Zod validation menangkap
+    // Disimpan apa adanya hanya untuk keterangan koreksi; nilai akhir dihitung dengan rumus.
+    const katGrad = rawKatGrad;
 
     return {
       nama: String(getVal(["nama", "namalengkap", "pengurus", "warga"])).trim(),
@@ -712,7 +771,7 @@ export default function PenerimaPage() {
   const saveEditRow = (idx: number) => {
     if (!editingData) return;
 
-    const { data, status, errors, warnings } = validateImportRow(editingData);
+    const { data, status, errors, warnings, notes } = validateImportRow(editingData, importRows[idx].kategoriExcel);
     const updated = [...importRows];
 
     updated[idx] = {
@@ -721,6 +780,7 @@ export default function PenerimaPage() {
       status,
       errors,
       warnings,
+      notes,
       acc: status !== "INVALID" ? updated[idx].acc : false, // Reset ACC jika menjadi invalid
     };
 
@@ -827,7 +887,8 @@ export default function PenerimaPage() {
       const res = await fetch("/api/warga", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(form)
+        // Kategori graduasi selalu hasil rumus (server juga menghitung ulang)
+        body: JSON.stringify({ ...form, kategoriGraduasi: hitungKategoriGraduasi(form) })
       });
       const result = await res.json();
       if (res.ok) {
@@ -1432,8 +1493,15 @@ export default function PenerimaPage() {
                       </span>
                     )}
                   </p>
+                  {jumlahDikoreksi > 0 && (
+                    <p style={{ fontSize: 12.5, color: "#1d4ed8", margin: "2px 0 0" }}>
+                      Graduasi dikoreksi otomatis: <strong>{jumlahDikoreksi}</strong>
+                      {" "}({koreksiBreakdown.map(([alasan, n]) => `${alasan}: ${n}`).join(" · ")})
+                    </p>
+                  )}
                   <p style={{ fontSize: 11.5, color: "var(--text-muted)", margin: "2px 0 0" }}>
-                    PERINGATAN tetap bisa di-push (akan diberi highlight kuning di tab Daftar). INVALID tidak bisa di-push.
+                    Kategori Graduasi dihitung otomatis dari komponen (AUD/SD → Rendah, SMP/Disabilitas → Sedang, SMA/Lansia → Tinggi).
+                    PERINGATAN bisa di-push jika dicentang manual. INVALID tidak bisa di-push.
                   </p>
                 </div>
                 <div>
@@ -1544,7 +1612,8 @@ export default function PenerimaPage() {
                           borderBottom: "1px solid var(--border)",
                           background: row.status === "INVALID"
                             ? "rgba(239, 68, 68, 0.03)"
-                            : row.status === "PERINGATAN" ? "rgba(245, 158, 11, 0.07)" : "transparent",
+                            : row.status === "PERINGATAN" ? "rgba(245, 158, 11, 0.07)"
+                            : row.notes.length > 0 ? "rgba(59, 130, 246, 0.07)" : "transparent",
                         }}>
                           {/* ACC Checkbox */}
                           <td style={{ padding: "10px 14px", textAlign: "center" }}>
@@ -1572,6 +1641,14 @@ export default function PenerimaPage() {
                                   lineHeight: 1.3, wordBreak: "break-word"
                                 }}>
                                   {row.errors.map((e, idx) => <div key={idx}>• {e}</div>)}
+                                </div>
+                              )}
+                              {row.notes.length > 0 && (
+                                <div style={{
+                                  fontSize: 10.5, color: "#1d4ed8", marginTop: 4, maxWidth: 160,
+                                  lineHeight: 1.3, wordBreak: "break-word"
+                                }}>
+                                  {row.notes.map((e, idx) => <div key={idx}>ℹ {e}</div>)}
                                 </div>
                               )}
                               {row.warnings.length > 0 && (
@@ -1725,29 +1802,12 @@ export default function PenerimaPage() {
                             )}
                           </td>
 
-                          {/* Graduasi */}
+                          {/* Graduasi — selalu hasil rumus; saat edit ikut berubah mengikuti komponen */}
                           <td style={{ padding: "10px 14px", textAlign: "center" }}>
-                            {isEditing ? (
-                              <select
-                                value={editingData?.kategoriGraduasi ?? ""}
-                                onChange={e => handleEditFieldChange("kategoriGraduasi", e.target.value)}
-                                style={{ padding: "4px 4px", borderRadius: 4, border: "1px solid var(--border)", fontSize: 12 }}
-                              >
-                                <option value="">(kosong)</option>
-                                <option value="Rendah">Rendah</option>
-                                <option value="Sedang">Sedang</option>
-                                <option value="Tinggi">Tinggi</option>
-                              </select>
-                            ) : (
-                              <span style={{
-                                padding: "3px 6px", borderRadius: 4, fontSize: 11, fontWeight: 700,
-                                // Rendah = hijau, Sedang = kuning/oranye, Tinggi = merah (sama dengan peta & PRD F3)
-                                background: (GRAD_COLOR[row.data.kategoriGraduasi as keyof typeof GRAD_COLOR] ?? { bg: "rgba(245, 158, 11, 0.18)" }).bg,
-                                color: (GRAD_COLOR[row.data.kategoriGraduasi as keyof typeof GRAD_COLOR] ?? { text: "#b45309" }).text,
-                              }}>
-                                {row.data.kategoriGraduasi || "-"}
-                              </span>
-                            )}
+                            <GraduasiBadge
+                              kategori={isEditing && editingData ? hitungKategoriGraduasi(editingData) : row.data.kategoriGraduasi}
+                              otomatis={isEditing}
+                            />
                           </td>
 
                           {/* Actions */}
@@ -1919,16 +1979,8 @@ export default function PenerimaPage() {
                 </div>
 
                 <div className="form-field">
-                  <label className="form-label" style={{ fontSize: 12, fontWeight: 600, display: "block", marginBottom: 6 }}>Kategori Graduasi</label>
-                  <select
-                    value={form.kategoriGraduasi}
-                    onChange={e => setForm({ ...form, kategoriGraduasi: e.target.value })}
-                    style={{ width: "100%", padding: "8px 12px", border: "1px solid var(--border)", borderRadius: 8, background: "var(--surface-2)", color: "var(--text)", fontSize: 13 }}
-                  >
-                    <option value="Rendah">Rendah</option>
-                    <option value="Sedang">Sedang</option>
-                    <option value="Tinggi">Tinggi</option>
-                  </select>
+                  <label className="form-label" style={{ fontSize: 12, fontWeight: 600, display: "block", marginBottom: 6 }}>Kategori Graduasi (otomatis)</label>
+                  <KategoriOtomatisField komponen={form} />
                 </div>
               </div>
               <div className="modal-foot" style={{ display: "flex", justifyContent: "flex-end", gap: 10, padding: "16px 24px", borderTop: "1px solid var(--border)" }}>
@@ -2026,19 +2078,8 @@ export default function PenerimaPage() {
                 </div>
 
                 <div className="form-field">
-                  <label className="form-label" style={{ fontSize: 12, fontWeight: 600, display: "block", marginBottom: 6 }}>Kategori Graduasi</label>
-                  <select
-                    value={editForm.kategoriGraduasi}
-                    onChange={e => setEditForm({ ...editForm, kategoriGraduasi: e.target.value })}
-                    style={{ width: "100%", padding: "8px 12px", border: "1px solid var(--border)", borderRadius: 8, background: "var(--surface-2)", color: "var(--text)", fontSize: 13 }}
-                  >
-                    {/* Data import bisa punya kategori kosong (PERINGATAN) → wajib dipilih saat edit */}
-                    <option value="" disabled>-- Pilih Kategori --</option>
-                    <option value="Rendah">Rendah</option>
-                    <option value="Sedang">Sedang</option>
-                    <option value="Tinggi">Tinggi</option>
-                  </select>
-                  {editFormErrors.kategoriGraduasi && <span style={{ color: "var(--error, #ef4444)", fontSize: 11, marginTop: 4, display: "block" }}>{editFormErrors.kategoriGraduasi}</span>}
+                  <label className="form-label" style={{ fontSize: 12, fontWeight: 600, display: "block", marginBottom: 6 }}>Kategori Graduasi (otomatis)</label>
+                  <KategoriOtomatisField komponen={editForm} />
                 </div>
               </div>
               <div className="modal-foot" style={{ display: "flex", justifyContent: "flex-end", gap: 10, padding: "16px 24px", borderTop: "1px solid var(--border)" }}>

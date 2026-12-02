@@ -1,13 +1,82 @@
 "use client";
 
-import { useState, useEffect, useCallback, useMemo } from "react";
+/**
+ * app/admin/page.tsx — Dashboard ringkasan PKH.
+ *
+ * Satu bagian = satu pertanyaan:
+ *  1. Kartu statistik → total penerima, desa, kecamatan, tambah bulan ini (/api/stats)
+ *  2. Komposisi        → se-kabupaten, berapa Rendah / Sedang / Tinggi?
+ *  3. Per kecamatan    → kecamatan mana yang paling banyak potensi graduasinya? (grafik / tabel)
+ *  4. Komponen PKH     → berapa jiwa per komponen (AUD … Lansia)?
+ *  5. Akses cepat      → tautan ke halaman kerja yang sebenarnya.
+ *
+ * Semua angka dihitung dari /api/map-data dengan rumus yang sama dengan peta
+ * (app/utils/rekapGraduasi.ts), jadi dashboard dan peta selalu cocok.
+ */
+
+import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import "./dashboard.css";
-import type { KecamatanRow, DashboardStats, RecentActivity, FormState, FormErrors, Toast } from "@/app/types";
-import Pagination from "@/app/components/Pagination";
+import WILAYAH_MASTER from "@/app/data/wilayahMaster.json";
+import { normalizeWilayahName } from "@/app/utils/mapUtils";
+import {
+  gabungRekap,
+  gabungRekapKomponen,
+  KOMPONEN_LABEL,
+  KOMPONEN_LIST,
+  REKAP_KOSONG,
+  type KategoriGraduasi,
+  type RekapGraduasi,
+  type RekapKomponen,
+} from "@/app/utils/rekapGraduasi";
 
+// ─── Types ────────────────────────────────────────────────────────────────────
 
-// ─── StatCard ─────────────────────────────────────────────────────────────────
+type Stat = RekapGraduasi & { jumlah: number; komponen: RekapKomponen };
+
+interface MapData {
+  kecamatanStats: Record<string, Stat>;
+  desaStats: Record<string, Stat>;
+}
+
+interface KecRow {
+  nama: string;
+  rekap: RekapGraduasi;
+}
+
+interface TipState {
+  x: number;
+  y: number;
+  title: string;
+  rekap: RekapGraduasi;
+}
+
+// ─── Konstanta ────────────────────────────────────────────────────────────────
+
+/** Urutan tetap kiri → kanan (tidak pernah diurutkan ulang). */
+const KATEGORI: { key: KategoriGraduasi; field: "totalRendah" | "totalSedang" | "totalTinggi" }[] = [
+  { key: "Rendah", field: "totalRendah" },
+  { key: "Sedang", field: "totalSedang" },
+  { key: "Tinggi", field: "totalTinggi" },
+];
+const FILL = (k: KategoriGraduasi) => `var(--grad-${k.toLowerCase()})`;
+const INK  = (k: KategoriGraduasi) => `var(--grad-ink-${k.toLowerCase()})`;
+
+const MASTER = WILAYAH_MASTER as { kecamatan: string; desa: string }[];
+const KECAMATAN_RESMI = Array.from(new Set(MASTER.map(p => p.kecamatan)));
+
+const fmt = (n: number) => n.toLocaleString("id-ID");
+const pct = (n: number, total: number) => (total > 0 ? Math.round((n / total) * 100) : 0);
+
+// ─── Komponen kecil ───────────────────────────────────────────────────────────
+
+interface ReportStats {
+  totalPenerima: number;
+  totalDesa: number;
+  totalKecamatan: number;
+  bulanIni?: number;
+}
+
 function StatCard({ label, value, sub, color, icon }: {
   label: string; value: string; sub?: string; color: string; icon: React.ReactNode
 }) {
@@ -24,278 +93,89 @@ function StatCard({ label, value, sub, color, icon }: {
   );
 }
 
-// ─── ToastContainer ───────────────────────────────────────────────────────────
-function ToastContainer({ toasts, onRemove }: { toasts: Toast[]; onRemove: (id: number) => void }) {
+function Tooltip({ tip }: { tip: TipState | null }) {
+  if (!tip) return null;
+  const { rekap } = tip;
+  // Tetap di dalam layar: geser ke kiri jika terlalu dekat tepi kanan
+  const left = Math.min(tip.x + 14, window.innerWidth - 200);
   return (
-    <div className="toast-container" aria-live="polite" aria-atomic="false">
-      {toasts.map((t) => (
-        <div key={t.id} className={`toast toast-${t.type}`} role="alert">
-          {t.type === "success" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>}
-          {t.type === "error"   && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>}
-          {t.type === "info"    && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>}
-          <span style={{ flex: 1 }}>{t.message}</span>
-          <button
-            onClick={() => onRemove(t.id)}
-            style={{ background: "none", border: "none", cursor: "pointer", color: "currentColor", opacity: 0.6, padding: "2px", display: "flex" }}
-            aria-label="Tutup notifikasi"
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-          </button>
+    <div className="db-tip" style={{ left, top: tip.y + 14 }} role="tooltip">
+      <div className="db-tip-title">{tip.title}</div>
+      {KATEGORI.map(({ key, field }) => (
+        <div key={key} className="db-tip-row">
+          <span><i className="db-swatch" style={{ background: FILL(key) }} />{key}</span>
+          <b>{fmt(rekap[field])} <span style={{ color: "var(--text-faint)", fontWeight: 400 }}>({pct(rekap[field], rekap.total)}%)</span></b>
         </div>
       ))}
+      <div className="db-tip-row" style={{ marginTop: 4, paddingTop: 4, borderTop: "1px solid var(--border-2)" }}>
+        <span>Total</span><b>{fmt(rekap.total)}</b>
+      </div>
     </div>
   );
 }
 
-// ─── Sort icons ───────────────────────────────────────────────────────────────
-const AscIcon  = () => <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>;
-const DescIcon = () => <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>;
+const IconUsers = () => <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>;
+const IconUpload = () => <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>;
+const IconFile = () => <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>;
+const IconMap = () => <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polygon points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6"/><line x1="8" y1="2" x2="8" y2="18"/><line x1="16" y1="6" x2="16" y2="22"/></svg>;
+const IconArrow = () => <svg className="db-link-arrow" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="9 18 15 12 9 6"/></svg>;
 
-// ─── Main Page ────────────────────────────────────────────────────────────────
+// ─── Halaman ──────────────────────────────────────────────────────────────────
+
 export default function AdminDashboard() {
-  const [showImportModal, setShowImportModal] = useState(false);
-  const [showAddModal,    setShowAddModal]    = useState(false);
-  const [showDetailModal, setShowDetailModal] = useState<KecamatanRow | null>(null);
-  const [search,          setSearch]          = useState("");
-  const [toasts,          setToasts]          = useState<Toast[]>([]);
-  const [toastCounter,    setToastCounter]    = useState(0);
-
-  // ── Dynamic MySQL States
-  const [stats, setStats] = useState<DashboardStats>({
-    totalPenerima: 0,
-    totalDesa: 0,
-    totalKecamatan: 0,
-    bulanIni: 0,
-  });
-  const [kecamatanList, setKecamatanList] = useState<KecamatanRow[]>([]);
-  const [recentWarga, setRecentWarga] = useState<RecentActivity[]>([]);
+  const [data, setData]       = useState<MapData | null>(null);
   const [loading, setLoading] = useState(true);
-
-  // ── Load live statistics and records
-  const loadDashboardData = async () => {
-    try {
-      const statsRes = await fetch("/api/stats");
-      if (statsRes.ok) {
-        const statsData = await statsRes.json();
-        setStats(statsData);
-      }
-
-      const mapRes = await fetch("/api/map-data");
-      if (mapRes.ok) {
-        const mapData = await mapRes.json();
-        if (mapData.kecamatanStats) {
-          const rows: KecamatanRow[] = Object.entries(mapData.kecamatanStats).map(([name, val]: [string, any]) => {
-            return {
-              nama: name,
-              jumlah: val.jumlah,
-            };
-          });
-          setKecamatanList(rows);
-        }
-
-        if (mapData.masyarakat) {
-          const allWarga: RecentActivity[] = [];
-          Object.entries(mapData.masyarakat).forEach(([key, list]: [string, any]) => {
-            // key = "kecamatan::desa" (PRD F4) → tampilkan nama desanya saja
-            const desaName = key.split("::").pop() ?? key;
-            list.forEach((w: any) => {
-              allWarga.push({
-                nama: w.nama,
-                desa: desaName,
-                tgl: "Baru Diimport"
-              });
-            });
-          });
-          if (allWarga.length > 0) {
-            setRecentWarga(allWarga.slice(0, 5));
-          }
-        }
-      }
-    } catch (err) {
-      console.error("Gagal memuat data dashboard:", err);
-    } finally {
-      setLoading(false);
-    }
-  };
+  const [error, setError]     = useState("");
+  const [view, setView]       = useState<"grafik" | "tabel">("grafik");
+  const [tip, setTip]         = useState<TipState | null>(null);
+  const [stats, setStats]     = useState<ReportStats>({ totalPenerima: 0, totalDesa: 0, totalKecamatan: 0, bulanIni: 0 });
 
   useEffect(() => {
-    loadDashboardData();
+    fetch("/api/stats")
+      .then(res => (res.ok ? res.json() : null))
+      .then((d: ReportStats | null) => { if (d) setStats(d); })
+      .catch(() => {});
+
+    fetch("/api/map-data")
+      .then(res => {
+        if (!res.ok) throw new Error("Gagal memuat data dashboard.");
+        return res.json();
+      })
+      .then((d: MapData) => setData(d))
+      .catch((e: unknown) => setError(e instanceof Error ? e.message : "Gagal memuat data dashboard."))
+      .finally(() => setLoading(false));
   }, []);
 
-  // ── Sort state ──────────────────────────────────────────────────────────
-  const [sortField, setSortField] = useState<keyof KecamatanRow | null>(null);
-  const [sortAsc,   setSortAsc]   = useState(true);
+  // ── Turunan data ─────────────────────────────────────────────────────────
+  const ringkasan = useMemo(() => {
+    const kecStats  = data?.kecamatanStats ?? {};
 
-  const handleSortBy = (field: keyof KecamatanRow) => {
-    if (sortField === field) setSortAsc(v => !v);
-    else { setSortField(field); setSortAsc(true); }
-  };
+    const statList = Object.values(kecStats);
+    const rekap    = statList.length ? gabungRekap(statList) : REKAP_KOSONG;
+    const komponen = gabungRekapKomponen(statList.map(s => s.komponen).filter(Boolean));
 
-  // ── Form state ──────────────────────────────────────────────────────────
-  const [form,           setForm]           = useState<FormState>({ nama: "", kecamatan: "", desa: "", alamat: "" });
-  const [formErrors,     setFormErrors]     = useState<FormErrors>({});
-  const [formSubmitting, setFormSubmitting] = useState(false);
+    // Semua 17 kecamatan resmi tampil (termasuk yang belum ada data), urut total terbanyak
+    const kecRows: KecRow[] = KECAMATAN_RESMI
+      .map(nama => ({ nama, rekap: kecStats[normalizeWilayahName(nama)] ?? REKAP_KOSONG }))
+      .sort((a, b) => b.rekap.total - a.rekap.total || a.nama.localeCompare(b.nama, "id"));
 
-  // ── Import state ────────────────────────────────────────────────────────
-  const [importFile,       setImportFile]       = useState<File | null>(null);
-  const [importDragging,   setImportDragging]   = useState(false);
-  const [importProcessing, setImportProcessing] = useState(false);
+    return { rekap, komponen, kecRows };
+  }, [data]);
 
-  // ── Pagination state ────────────────────────────────────────────────────
-  const [currentPage, setCurrentPage] = useState(1);
-  const [pageSize, setPageSize] = useState(10);
+  const { rekap, komponen, kecRows } = ringkasan;
+  const maxKec      = Math.max(1, ...kecRows.map(r => r.rekap.total));
+  const kecTanpaData = kecRows.filter(r => r.rekap.total === 0);
+  const maxKomponen = Math.max(1, ...KOMPONEN_LIST.map(k => komponen[k].jumlah));
+  const kosong      = !loading && !error && rekap.total === 0;
 
-  // ── Filtered + sorted data ──────────────────────────────────────────────
-  const filtered = useMemo(() => {
-    let rows = kecamatanList.filter(k =>
-      k.nama.toLowerCase().includes(search.toLowerCase())
-    );
-    if (sortField) {
-      const dir = sortAsc ? 1 : -1;
-      rows = [...rows].sort((a, b) => {
-        const va = a[sortField]; const vb = b[sortField];
-        if (typeof va === "string" && typeof vb === "string")
-          return va.localeCompare(vb, "id") * dir;
-        return ((va as number) - (vb as number)) * dir;
-      });
-    }
-    return rows;
-  }, [search, sortField, sortAsc]);
+  const showTip = (e: React.MouseEvent, title: string, r: RekapGraduasi) =>
+    setTip({ x: e.clientX, y: e.clientY, title, rekap: r });
 
-  // Reset page when filter/sort changes
-  useEffect(() => {
-    setCurrentPage(1);
-  }, [search, sortField, sortAsc]);
-
-  const paginatedKecamatan = useMemo(() => {
-    if (pageSize === -1) return filtered;
-    const start = (currentPage - 1) * pageSize;
-    return filtered.slice(start, start + pageSize);
-  }, [filtered, currentPage, pageSize]);
-
-  const totalPages = pageSize === -1 ? 1 : Math.ceil(filtered.length / pageSize);
-
-  // ── Toast helpers ────────────────────────────────────────────────────────
-  const addToast = useCallback((type: Toast["type"], message: string) => {
-    const id = toastCounter + 1;
-    setToastCounter(id);
-    setToasts(prev => [...prev, { id, type, message }]);
-    setTimeout(() => setToasts(prev => prev.filter(t => t.id !== id)), 4000);
-  }, [toastCounter]);
-
-  const removeToast = useCallback((id: number) => {
-    setToasts(prev => prev.filter(t => t.id !== id));
-  }, []);
-
-  // ── Escape key handler ───────────────────────────────────────────────────
-  useEffect(() => {
-    const handleKeydown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (showDetailModal) { setShowDetailModal(null); return; }
-        if (showAddModal)    { setShowAddModal(false); resetForm(); return; }
-        if (showImportModal) { setShowImportModal(false); setImportFile(null); }
-      }
-    };
-    document.addEventListener("keydown", handleKeydown);
-    return () => document.removeEventListener("keydown", handleKeydown);
-  }, [showImportModal, showAddModal, showDetailModal]);
-
-  // ── Form helpers ─────────────────────────────────────────────────────────
-  function validateForm(): FormErrors {
-    const errors: FormErrors = {};
-    
-    if (!form.nama.trim())      errors.nama      = "Nama lengkap wajib diisi.";
-    if (!form.kecamatan)        errors.kecamatan = "Kecamatan wajib dipilih.";
-    if (!form.desa.trim())      errors.desa      = "Desa/kelurahan wajib diisi.";
-    if (!form.alamat.trim())    errors.alamat    = "Alamat lengkap wajib diisi.";
-    return errors;
-  }
-
-  function resetForm() {
-    setForm({ nama: "", kecamatan: "", desa: "", alamat: "" });
-    setFormErrors({});
-    setFormSubmitting(false);
-  }
-
-  const updateForm = (field: keyof FormState, value: string) => {
-    setForm(prev => ({ ...prev, [field]: value }));
-    if (formErrors[field]) setFormErrors(prev => { const e = { ...prev }; delete e[field]; return e; });
-  };
-
-  // ── Submit ───────────────────────────────────────────────────────────────
-  const handleSubmitAdd = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const errors = validateForm();
-    if (Object.keys(errors).length > 0) { setFormErrors(errors); return; }
-    setFormSubmitting(true);
-    await new Promise(r => setTimeout(r, 800));
-    setFormSubmitting(false);
-    setShowAddModal(false);
-    resetForm();
-    addToast("success", `Data "${form.nama}" berhasil ditambahkan.`);
-  };
-
-  // ── Export CSV ───────────────────────────────────────────────────────────
-  const handleExportCsv = () => {
-    const header = "No,Kecamatan,Jumlah Penerima";
-    const rows   = kecamatanList.map((r, i) => `${i+1},"${r.nama}",${r.jumlah}`);
-    const csv    = [header, ...rows].join("\n");
-    const blob   = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-    const url    = URL.createObjectURL(blob);
-    const a      = document.createElement("a");
-    a.href = url; a.download = `pkh-kecamatan-${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click(); URL.revokeObjectURL(url);
-    addToast("success", "File CSV berhasil diunduh.");
-  };
-
-  // ── File import handlers ─────────────────────────────────────────────────
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0] ?? null;
-    if (file && file.size > 10 * 1024 * 1024) { addToast("error", "Ukuran file melebihi 10MB."); return; }
-    setImportFile(file);
-  };
-  const handleDrop = (e: React.DragEvent) => {
-    e.preventDefault(); setImportDragging(false);
-    const file = e.dataTransfer.files[0];
-    if (!file) return;
-    if (!file.name.match(/\.(xlsx|xls)$/i)) { addToast("error", "Format tidak didukung. Gunakan .xlsx atau .xls"); return; }
-    if (file.size > 10 * 1024 * 1024) { addToast("error", "Ukuran file melebihi 10MB."); return; }
-    setImportFile(file);
-  };
-  const handleProcessImport = async () => {
-    if (!importFile) return;
-    setImportProcessing(true);
-    await new Promise(r => setTimeout(r, 1500));
-    setImportProcessing(false);
-    setShowImportModal(false);
-    setImportFile(null);
-    addToast("success", `File "${importFile.name}" berhasil diproses.`);
-  };
-
-  // ── Sort indicator ───────────────────────────────────────────────────────
-  const SortBtn = ({ field }: { field: keyof KecamatanRow }) => (
-    <span style={{ marginLeft: 4, opacity: sortField === field ? 0.9 : 0.2, color: sortField === field ? "var(--primary)" : "inherit" }}>
-      {sortField === field && !sortAsc ? <DescIcon /> : <AscIcon />}
-    </span>
-  );
-
-  const ThSort = ({ field, label, className }: { field: keyof KecamatanRow; label: string; className?: string }) => (
-    <th
-      className={className}
-      onClick={() => handleSortBy(field)}
-      style={{ cursor: "pointer", userSelect: "none" }}
-      title={`Urutkan berdasarkan ${label}`}
-    >
-      <span style={{ display: "inline-flex", alignItems: "center" }}>
-        {label}<SortBtn field={field} />
-      </span>
-    </th>
-  );
-
-  // ── Render ───────────────────────────────────────────────────────────────
   return (
-    <div className="dash-root">
-      {/* Stats */}
+    <div className={`dash-root ${loading ? "db-loading" : ""}`}>
+      {error && <div className="db-card db-empty" role="alert">{error}</div>}
+
+      {/* ── 1. Kartu statistik ────────────────────────────────────────── */}
       <div className="stats-grid">
         <StatCard label="Total Penerima PKH" value={stats.totalPenerima.toLocaleString("id-ID")} sub="Aktif terdaftar" color="#1A6EA8"
           icon={<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>}
@@ -311,279 +191,207 @@ export default function AdminDashboard() {
         />
       </div>
 
-      {/* Main grid */}
-      <div className="main-grid">
-        {/* Table card */}
-        <div className="card table-card">
-          <div className="card-head">
-            <div>
-              <h2 className="card-title">Data Penerima Per Kecamatan</h2>
-              <p className="card-desc">Rekap PKH berdasarkan wilayah kecamatan</p>
+      {kosong ? (
+        <div className="db-card db-empty">
+          Belum ada data penerima. <Link href="/admin/penerima?tab=import" className="db-inline-link">Import data Excel</Link> untuk mulai.
+        </div>
+      ) : (
+        <>
+          {/* ── 2. Komposisi se-kabupaten ──────────────────────────────── */}
+          <div className="db-card">
+            <div className="db-card-head">
+              <div>
+                <h2 className="db-title">Komposisi Potensi Graduasi</h2>
+                <p className="db-desc">Seluruh penerima PKH di Kabupaten Purwakarta</p>
+              </div>
             </div>
-            <div className="card-actions">
-              <div className="search-box">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-                <input
-                  className="search-input" type="text" placeholder="Cari kecamatan…"
-                  value={search} onChange={e => setSearch(e.target.value)}
-                />
-                {search && (
-                  <button onClick={() => setSearch("")} aria-label="Hapus pencarian"
-                    style={{ background: "none", border: "none", cursor: "pointer", padding: 0, display: "flex", color: "var(--text-faint)" }}>
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-                  </button>
+            <div className="db-card-body">
+              <div
+                className="db-seg"
+                role="img"
+                aria-label={KATEGORI.map(({ key, field }) => `${key} ${fmt(rekap[field])} (${pct(rekap[field], rekap.total)}%)`).join(", ")}
+                onMouseLeave={() => setTip(null)}
+              >
+                {KATEGORI.map(({ key, field }) => {
+                  const n = rekap[field];
+                  if (n === 0) return null;
+                  const share = pct(n, rekap.total);
+                  return (
+                    <div
+                      key={key}
+                      className="db-seg-part"
+                      style={{ flex: `${n} 1 0`, background: FILL(key), color: INK(key) }}
+                      onMouseMove={e => showTip(e, "Kabupaten Purwakarta", rekap)}
+                    >
+                      {/* Label hanya jika blok cukup lebar; selebihnya lewat legenda & tooltip */}
+                      {share >= 8 && `${share}%`}
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="db-legend">
+                {KATEGORI.map(({ key, field }) => (
+                  <span key={key} className="db-legend-item">
+                    <i className="db-swatch" style={{ background: FILL(key) }} />
+                    {key} <strong>{fmt(rekap[field])}</strong>
+                  </span>
+                ))}
+                {rekap.total > rekap.totalRendah + rekap.totalSedang + rekap.totalTinggi && (
+                  <span className="db-legend-item">
+                    Tanpa kategori <strong>{fmt(rekap.total - rekap.totalRendah - rekap.totalSedang - rekap.totalTinggi)}</strong>
+                  </span>
                 )}
               </div>
-              <button className="btn-secondary" onClick={() => setShowImportModal(true)}>
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-                Import
-              </button>
-              <button className="btn-primary" onClick={() => setShowAddModal(true)}>
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-                Tambah
-              </button>
             </div>
           </div>
 
-          <div className="table-wrap">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>No</th>
-                  <ThSort field="nama"     label="Kecamatan"       className="td-nama" />
-                  <ThSort field="jumlah"   label="Jml Penerima"    className="td-jumlah" />
-                  <th>Aksi</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filtered.length === 0 ? (
-                  <tr>
-                    <td colSpan={4} style={{ textAlign: "center", padding: "32px", color: "var(--text-faint)" }}>
-                      Tidak ada data yang cocok dengan pencarian.
-                    </td>
-                  </tr>
-                ) : (
-                  paginatedKecamatan.map((row, i) => {
-                    const globalIdx = pageSize === -1 ? i + 1 : (currentPage - 1) * pageSize + i + 1;
-                    return (
-                      <tr key={`${row.nama}-${i}`}>
-                        <td className="td-no">{globalIdx}</td>
-                        <td className="td-nama">{row.nama}</td>
-                        <td className="td-jumlah">{row.jumlah.toLocaleString("id-ID")}</td>
-                        <td>
-                          <div className="row-actions">
-                            <button className="act-btn act-view" title={`Detail ${row.nama}`} aria-label={`Detail ${row.nama}`} onClick={() => setShowDetailModal(row)}>
-                              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-                            </button>
-                            <button className="act-btn act-edit" title={`Edit ${row.nama}`} aria-label={`Edit ${row.nama}`} onClick={() => addToast("info", "Fitur edit akan tersedia setelah database dikonfigurasi.")}>
-                              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
+          <div className="db-main">
+            {/* ── 3. Per kecamatan ───────────────────────────────────────── */}
+            <div className="db-card">
+              <div className="db-card-head">
+                <div>
+                  <h2 className="db-title">Potensi Graduasi per Kecamatan</h2>
+                  <p className="db-desc">Diurutkan dari jumlah penerima terbanyak</p>
+                </div>
+                <div className="db-toggle" role="group" aria-label="Tampilan">
+                  <button aria-pressed={view === "grafik"} onClick={() => setView("grafik")}>Grafik</button>
+                  <button aria-pressed={view === "tabel"} onClick={() => setView("tabel")}>Tabel</button>
+                </div>
+              </div>
 
-          <div style={{ display: "flex", flexDirection: "column" }}>
-            <Pagination
-              currentPage={currentPage}
-              totalPages={totalPages}
-              totalItems={filtered.length}
-              pageSize={pageSize}
-              onPageChange={setCurrentPage}
-              onPageSizeChange={setPageSize}
-              itemLabel="kecamatan"
-            />
-            <div style={{ display: "flex", justifyContent: "flex-end", padding: "8px 16px 12px", borderTop: "1px solid var(--border-2)" }}>
-              <button className="btn-export" onClick={handleExportCsv}>
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-                Export .csv
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* Right column */}
-        <div className="side-col">
-          {/* Recent */}
-          <div className="card activity-card">
-            <div className="card-head-simple">
-              <h2 className="card-title">Data Baru Ditambahkan</h2>
-              <span className="badge-new">Terbaru</span>
-            </div>
-            <ul className="activity-list">
-              {recentWarga.map((r, i) => (
-                <li key={i} className="activity-item">
-                  <div className="act-avatar">{r.nama.charAt(0)}</div>
-                  <div className="act-info">
-                    <span className="act-name">{r.nama}</span>
-                    <span className="act-meta">{r.desa} · {r.tgl}</span>
-                  </div>
-                  
-                </li>
-              ))}
-            </ul>
-          </div>
-
-          {/* Quick links */}
-          <div className="card quick-card">
-            <h2 className="card-title" style={{ marginBottom: 14 }}>Aksi Cepat</h2>
-            <div className="quick-grid">
-              <button className="quick-btn" onClick={() => setShowImportModal(true)}>
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-                Import Excel
-              </button>
-              <button className="quick-btn" onClick={() => setShowAddModal(true)}>
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-                Tambah Manual
-              </button>
-              <button className="quick-btn" onClick={handleExportCsv}>
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-                Export Laporan
-              </button>
-              <Link href="/map" className="quick-btn" style={{ textDecoration: "none" }}>
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polygon points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6"/><line x1="8" y1="2" x2="8" y2="18"/><line x1="16" y1="6" x2="16" y2="22"/></svg>
-                Buka Peta
-              </Link>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* ── Import Modal ──────────────────────────────────────────────────── */}
-      {showImportModal && (
-        <div className="modal-overlay" onClick={() => { setShowImportModal(false); setImportFile(null); }} role="dialog" aria-modal="true" aria-labelledby="import-modal-title">
-          <div className="modal" onClick={e => e.stopPropagation()}>
-            <div className="modal-head">
-              <h3 id="import-modal-title">Import Data Excel</h3>
-              <button className="modal-close" onClick={() => { setShowImportModal(false); setImportFile(null); }} aria-label="Tutup modal import">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-              </button>
-            </div>
-            <div className="modal-body">
-              <label
-                className={`drop-zone ${importDragging ? "dragging" : ""} ${importFile ? "has-file" : ""}`}
-                onDragOver={e => { e.preventDefault(); setImportDragging(true); }}
-                onDragLeave={() => setImportDragging(false)}
-                onDrop={handleDrop}
-              >
-                <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke={importFile ? "var(--success,#15803d)" : "var(--text-faint,#95aabf)"} strokeWidth="1.5">
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>
-                </svg>
-                {importFile ? (
+              <div className="db-card-body">
+                {view === "grafik" ? (
                   <>
-                    <p className="drop-file-name">{importFile.name}</p>
-                    <p className="drop-sub">{(importFile.size / 1024).toFixed(1)} KB · Siap diproses</p>
+                    <div className="db-legend" style={{ marginTop: 0, marginBottom: 10 }}>
+                      {KATEGORI.map(({ key }) => (
+                        <span key={key} className="db-legend-item">
+                          <i className="db-swatch" style={{ background: FILL(key) }} />{key}
+                        </span>
+                      ))}
+                    </div>
+                    <div className="db-rows" onMouseLeave={() => setTip(null)}>
+                      {kecRows.filter(r => r.rekap.total > 0).map(({ nama, rekap: r }) => (
+                        <div
+                          key={nama}
+                          className={`db-row ${r.total === 0 ? "db-row-zero" : ""}`}
+                          tabIndex={0}
+                          aria-label={`${nama}: total ${r.total}, Rendah ${r.totalRendah}, Sedang ${r.totalSedang}, Tinggi ${r.totalTinggi}`}
+                          onMouseMove={e => r.total > 0 && showTip(e, `Kec. ${nama}`, r)}
+                          onFocus={e => {
+                            const b = e.currentTarget.getBoundingClientRect();
+                            if (r.total > 0) setTip({ x: b.left + 140, y: b.top + 10, title: `Kec. ${nama}`, rekap: r });
+                          }}
+                          onBlur={() => setTip(null)}
+                        >
+                          <span className="db-row-name" title={nama}>{nama}</span>
+                          <span className="db-row-track">
+                            {r.total === 0 ? (
+                              <span className="db-row-empty">Belum ada data</span>
+                            ) : (
+                              <span className="db-stack" style={{ width: `${(r.total / maxKec) * 100}%` }}>
+                                {KATEGORI.map(({ key, field }) =>
+                                  r[field] > 0 ? <span key={key} style={{ flex: `${r[field]} 1 0`, background: FILL(key) }} /> : null,
+                                )}
+                              </span>
+                            )}
+                          </span>
+                          <span className="db-row-total">{r.total > 0 ? fmt(r.total) : "–"}</span>
+                        </div>
+                      ))}
+                    </div>
+                    {kecTanpaData.length > 0 && (
+                      <p className="db-note">
+                        <strong>{kecTanpaData.length} kecamatan belum ada data:</strong>{" "}
+                        {kecTanpaData.map(r => r.nama).join(", ")}.
+                      </p>
+                    )}
                   </>
                 ) : (
-                  <>
-                    <p className="drop-title">Tarik &amp; lepas file di sini</p>
-                    <p className="drop-sub">atau klik untuk memilih file</p>
-                    <span className="drop-label">Pilih File</span>
-                    <p className="drop-hint">Format: XLSX, XLS — Maks. 10MB</p>
-                  </>
+                  <div className="db-table-wrap">
+                    <table className="db-table">
+                      <thead>
+                        <tr>
+                          <th>Kecamatan</th>
+                          <th className="num">Total</th>
+                          <th className="num">Rendah</th>
+                          <th className="num">Sedang</th>
+                          <th className="num">Tinggi</th>
+                          <th>Dominan</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {kecRows.map(({ nama, rekap: r }) => (
+                          <tr key={nama}>
+                            <td>{nama}</td>
+                            <td className="num"><strong>{fmt(r.total)}</strong></td>
+                            <td className="num">{fmt(r.totalRendah)}</td>
+                            <td className="num">{fmt(r.totalSedang)}</td>
+                            <td className="num">{fmt(r.totalTinggi)}</td>
+                            <td>
+                              {r.kategoriDominan === "Tidak Ada Data" ? (
+                                <span style={{ color: "var(--text-faint)" }}>–</span>
+                              ) : (
+                                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                                  <i className="db-swatch" style={{ background: FILL(r.kategoriDominan) }} />
+                                  {r.kategoriDominan} ({r.persenDominan}%)
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 )}
-                <input type="file" accept=".xlsx,.xls" style={{ display: "none" }} onChange={handleFileChange} />
-              </label>
+              </div>
             </div>
-            <div className="modal-foot">
-              <button className="btn-ghost" onClick={() => { setShowImportModal(false); setImportFile(null); }}>Batal</button>
-              <button className="btn-process" disabled={!importFile || importProcessing} onClick={handleProcessImport}>
-                {importProcessing && <span className="btn-spinner-dark" />}
-                {importProcessing ? "Memproses…" : "Proses File"}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
-      {/* ── Add Penerima Modal ────────────────────────────────────────────── */}
-      {showAddModal && (
-        <div className="modal-overlay" onClick={() => { setShowAddModal(false); resetForm(); }} role="dialog" aria-modal="true" aria-labelledby="add-modal-title">
-          <div className="modal modal-wide" onClick={e => e.stopPropagation()}>
-            <div className="modal-head">
-              <h3 id="add-modal-title">Tambah Penerima PKH</h3>
-              <button className="modal-close" onClick={() => { setShowAddModal(false); resetForm(); }} aria-label="Tutup modal tambah">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-              </button>
-            </div>
-            <form onSubmit={handleSubmitAdd} noValidate>
-              <div className="modal-body">
-                <div className="form-grid">
-                  <div className="form-field">
-                    <label className="form-label" htmlFor="f-nama">Nama Lengkap</label>
-                    <input id="f-nama" className={`form-input ${formErrors.nama ? "input-error" : ""}`}
-                      type="text" placeholder="Nama sesuai KTP"
-                      value={form.nama} onChange={e => updateForm("nama", e.target.value)} aria-invalid={!!formErrors.nama}
-                    />
-                    {formErrors.nama && <span className="form-error-text" role="alert">{formErrors.nama}</span>}
+            <div className="db-side">
+              {/* ── 4. Komponen PKH ──────────────────────────────────────── */}
+              <div className="db-card">
+                <div className="db-card-head">
+                  <div>
+                    <h2 className="db-title">Komponen PKH</h2>
+                    <p className="db-desc">Jumlah jiwa per komponen dan jumlah KPM yang memilikinya</p>
                   </div>
-                  <div className="form-field">
-                    <label className="form-label" htmlFor="f-kecamatan">Kecamatan</label>
-                    <select id="f-kecamatan" className={`form-input ${formErrors.kecamatan ? "input-error" : ""}`}
-                      value={form.kecamatan} onChange={e => updateForm("kecamatan", e.target.value)} aria-invalid={!!formErrors.kecamatan}
-                    >
-                      <option value="">-- Pilih Kecamatan --</option>
-                      {kecamatanList.map((k: KecamatanRow) => <option key={k.nama} value={k.nama}>{k.nama}</option>)}
-                    </select>
-                    {formErrors.kecamatan && <span className="form-error-text" role="alert">{formErrors.kecamatan}</span>}
-                  </div>
-                  <div className="form-field">
-                    <label className="form-label" htmlFor="f-desa">Desa / Kelurahan</label>
-                    <input id="f-desa" className={`form-input ${formErrors.desa ? "input-error" : ""}`}
-                      type="text" placeholder="Nama desa/kelurahan"
-                      value={form.desa} onChange={e => updateForm("desa", e.target.value)} aria-invalid={!!formErrors.desa}
-                    />
-                    {formErrors.desa && <span className="form-error-text" role="alert">{formErrors.desa}</span>}
-                  </div>
-                  <div className="form-field form-field-full">
-                    <label className="form-label" htmlFor="f-alamat">Alamat Lengkap</label>
-                    <textarea id="f-alamat" className={`form-input form-textarea ${formErrors.alamat ? "input-error" : ""}`}
-                      placeholder="RT/RW, nama jalan, nomor rumah…"
-                      value={form.alamat} onChange={e => updateForm("alamat", e.target.value)} aria-invalid={!!formErrors.alamat}
-                    />
-                    {formErrors.alamat && <span className="form-error-text" role="alert">{formErrors.alamat}</span>}
+                </div>
+                <div className="db-card-body">
+                  <div className="db-hbar">
+                    {KOMPONEN_LIST.map(k => (
+                      <div key={k} className="db-hbar-item">
+                        <div className="db-hbar-head">
+                          <span className="db-hbar-name">{KOMPONEN_LABEL[k]}</span>
+                          <span className="db-hbar-val">
+                            {fmt(komponen[k].jumlah)} <small>jiwa · {fmt(komponen[k].kpm)} KPM</small>
+                          </span>
+                        </div>
+                        <div className="db-hbar-track">
+                          <span className="db-hbar-bar" style={{ width: `${(komponen[k].jumlah / maxKomponen) * 100}%` }} />
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 </div>
               </div>
-              <div className="modal-foot">
-                <button type="button" className="btn-ghost" onClick={() => { setShowAddModal(false); resetForm(); }}>Batal</button>
-                <button type="submit" className="btn-primary" disabled={formSubmitting}>
-                  {formSubmitting && <span className="btn-spinner-dark" />}
-                  {formSubmitting ? "Menyimpan…" : "Simpan Data"}
-                </button>
+
+              {/* ── 5. Akses cepat ───────────────────────────────────────── */}
+              <div className="db-card">
+                <div className="db-card-head"><h2 className="db-title">Akses Cepat</h2></div>
+                <div className="db-card-body" style={{ paddingTop: 6, paddingBottom: 8 }}>
+                  <nav className="db-links">
+                    <Link href="/admin/penerima" className="db-link"><IconUsers />Kelola data penerima<IconArrow /></Link>
+                    <Link href="/admin/penerima?tab=import" className="db-link"><IconUpload />Import data Excel<IconArrow /></Link>
+                    <Link href="/admin/laporan" className="db-link"><IconFile />Laporan &amp; unduh data<IconArrow /></Link>
+                    <Link href="/map" target="_blank" rel="noopener noreferrer" className="db-link"><IconMap />Buka peta sebaran<IconArrow /></Link>
+                  </nav>
+                </div>
               </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* ── Detail Kecamatan Modal ─────────────────────────────────────────── */}
-      {showDetailModal && (
-        <div className="modal-overlay" onClick={() => setShowDetailModal(null)} role="dialog" aria-modal="true" aria-labelledby="detail-modal-title">
-          <div className="modal" onClick={e => e.stopPropagation()}>
-            <div className="modal-head">
-              <h3 id="detail-modal-title">Detail: Kec. {showDetailModal.nama}</h3>
-              <button className="modal-close" onClick={() => setShowDetailModal(null)} aria-label="Tutup modal detail">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-              </button>
-            </div>
-            <div className="modal-body">
-              <div className="detail-row"><span className="detail-label">Kecamatan</span><span className="detail-value">{showDetailModal.nama}</span></div>
-              <div className="detail-row"><span className="detail-label">Jumlah Penerima PKH</span><span className="detail-value" style={{ color: "var(--primary-text)" }}>{showDetailModal.jumlah.toLocaleString("id-ID")} jiwa</span></div>
-            </div>
-            <div className="modal-foot">
-              <button className="btn-ghost" onClick={() => setShowDetailModal(null)}>Tutup</button>
             </div>
           </div>
-        </div>
+        </>
       )}
 
-      <ToastContainer toasts={toasts} onRemove={removeToast} />
+      <Tooltip tip={tip} />
     </div>
   );
 }

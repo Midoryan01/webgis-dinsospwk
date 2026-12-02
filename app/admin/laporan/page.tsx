@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { zip as createShapefileZip } from "@mapbox/shp-write";
 import * as XLSX from "xlsx";
+import { rekapDariWarga } from "@/app/utils/rekapGraduasi";
 
 type RegionProperties = Record<string, unknown>;
 type RegionFeature = GeoJSON.Feature<GeoJSON.Geometry, RegionProperties>;
@@ -228,20 +229,34 @@ export default function LaporanPage() {
         throw new Error("Batas wilayah untuk pilihan tersebut tidak ditemukan.");
       }
 
-      // TPKH = jumlah warga penerima PKH per poligon (PRD F2, untuk SHP & GeoJSON).
+      // Atribut tambahan per poligon (untuk SHP & GeoJSON):
+      //  - TPKH   = jumlah warga penerima PKH (PRD F2).
+      //  - KPGRAD = kategori Potensi Graduasi dominan (kategori dengan warga terbanyak;
+      //             seri → Tinggi > Sedang > Rendah). Aturan sama dengan peta, lihat
+      //             app/utils/rekapGraduasi.ts. "Tidak Ada Data" jika tidak ada warga berkategori.
       // Level desa dicocokkan dengan pasangan kecamatan + desa, level kecamatan dengan nama kecamatan.
       const isDesaLevel = Boolean(desa);
-      const jumlahPerWilayah = new Map<string, number>();
+      const wargaPerWilayah = new Map<string, WargaExportItem[]>();
       for (const w of await fetchWargaList()) {
         const key = isDesaLevel ? regionKey(w.kecamatan, w.desa) : regionKey(w.kecamatan);
-        jumlahPerWilayah.set(key, (jumlahPerWilayah.get(key) ?? 0) + 1);
+        const list = wargaPerWilayah.get(key);
+        if (list) list.push(w);
+        else wargaPerWilayah.set(key, [w]);
       }
       const collection: RegionCollection = {
         ...source,
         features: filteredFeatures.map((feature) => {
           const props = feature.properties ?? {};
           const key = isDesaLevel ? regionKey(props.WADMKC, props.WADMKD) : regionKey(props.WADMKC);
-          return { ...feature, properties: { ...props, TPKH: jumlahPerWilayah.get(key) ?? 0 } };
+          const warga = wargaPerWilayah.get(key) ?? [];
+          return {
+            ...feature,
+            properties: {
+              ...props,
+              TPKH: warga.length,
+              KPGRAD: rekapDariWarga(warga).kategoriDominan,
+            },
+          };
         }),
       };
       const shapefileName = desa
