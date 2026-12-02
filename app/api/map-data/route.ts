@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { normalizeWilayahName } from "@/app/utils/mapUtils";
 
 // Helper function to calculate the dominant graduation category with tie-breaker: Tinggi > Sedang > Rendah
 function getDominantCategory(rendah: number, sedang: number, tinggi: number) {
@@ -82,18 +83,19 @@ export async function GET() {
 
         const desaDominant = getDominantCategory(desaTotalRendah, desaTotalSedang, desaTotalTinggi);
 
-        desaStats[d.nama] = {
+        const desaKey = normalizeWilayahName(d.nama);
+        desaStats[desaKey] = {
           jumlah: d.warga.length,
           kategoriDominan: desaDominant.nama,
           skorDominan: desaDominant.skor,
         };
 
-        masyarakat[d.nama] = d.warga;
+        masyarakat[desaKey] = d.warga;
       }
 
       const kecDominant = getDominantCategory(kecTotalRendah, kecTotalSedang, kecTotalTinggi);
 
-      kecamatanStats[kec.nama] = {
+      kecamatanStats[normalizeWilayahName(kec.nama)] = {
         jumlah: kecJumlah,
         kategoriDominan: kecDominant.nama,
         skorDominan: kecDominant.skor,

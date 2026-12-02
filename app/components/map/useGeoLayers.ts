@@ -19,7 +19,7 @@ import {
   valueFor,
   quantileBreaks,
   getColorFor,
-  createLegendHTML,
+  normalizeWilayahName,
   STROKE_KEC,
   STROKE_DESA,
 } from "@/app/utils/mapUtils";
@@ -86,7 +86,6 @@ export function useGeoLayers({
   // Leaflet layer refs
   const kecLayerRef    = useRef<L.GeoJSON | null>(null);
   const desaLayerRef   = useRef<L.GeoJSON | null>(null);
-  const legendRef      = useRef<L.Control | null>(null);
   const geoCacheRef    = useRef<GeoCache | null>(null);
   const breaksKecRef   = useRef<number[]>([]);
   const breaksDesaRef  = useRef<number[]>([]);
@@ -116,25 +115,6 @@ export function useGeoLayers({
       });
   }, []);
 
-  // ── Legend ────────────────────────────────────────────────────────────────
-
-  const rebuildLegend = useCallback((
-    map: L.Map,
-    breaks: number[],
-    currentMetric: MetricType,
-    dark: boolean,
-  ) => {
-    if (legendRef.current) map.removeControl(legendRef.current);
-    const legend = new L.Control({ position: "bottomright" });
-    legend.onAdd = () => {
-      const div = L.DomUtil.create("div");
-      div.innerHTML = createLegendHTML(breaks, currentMetric, dark);
-      return div;
-    };
-    legend.addTo(map);
-    legendRef.current = legend;
-  }, []);
-
   // ── Style functions ───────────────────────────────────────────────────────
 
   const styleKec = useCallback((
@@ -145,7 +125,7 @@ export function useGeoLayers({
     const code    = (f?.properties as Record<string, string>)?.WADMKC;
     const visible = kecVisibleRef.current.has(code);
     if (!visible) return { opacity: 0, fillOpacity: 0, weight: 0 };
-    const v = valueFor(kecStats[code], currentMetric);
+    const v = valueFor(kecStats[normalizeWilayahName(code)], currentMetric);
     return { color: STROKE_KEC, weight: 2.5, fillColor: getColorFor(v, breaks, currentMetric), fillOpacity: 0.72, opacity: 1 };
   }, [kecStats]);
 
@@ -161,7 +141,7 @@ export function useGeoLayers({
     const compositeKey = `${kec}:${name}`;
     const visible = desaVisibleRef.current.has(compositeKey);
     if (!visible) return { opacity: 0, fillOpacity: 0, weight: 0 };
-    const v = valueFor(desaStats[name], currentMetric);
+    const v = valueFor(desaStats[normalizeWilayahName(name)], currentMetric);
     return { color: STROKE_DESA, weight: 1.5, fillColor: getColorFor(v, breaks, currentMetric), fillOpacity: 0.72, opacity: 1 };
   }, [desaStats]);
 
@@ -211,7 +191,7 @@ export function useGeoLayers({
 
     // ── Kecamatan ──────────────────────────────────────────────────────────
     const valsKec  = (kecGeo.features || [])
-      .map(f => valueFor(kecStats[(f.properties as Record<string, string>)?.WADMKC], currentMetric))
+      .map(f => valueFor(kecStats[normalizeWilayahName((f.properties as Record<string, string>)?.WADMKC)], currentMetric))
       .filter(v => v !== 0 && !isNaN(v));
     const breaksKec = quantileBreaks(valsKec, 5);
     breaksKecRef.current = breaksKec;
@@ -222,13 +202,15 @@ export function useGeoLayers({
         const props  = f.properties as Record<string, string>;
         const code   = props?.WADMKC;
         const name   = code ?? "Unknown";
-        const v      = valueFor(kecStats[code], currentMetric);
+        const statKey = normalizeWilayahName(code);
+        const stat    = kecStats[statKey];
+        const v       = valueFor(stat, currentMetric);
         const metLbl = currentMetric === "jumlah" ? "Jumlah PKH" : "Graduasi Dominan";
         const vLbl   = currentMetric === "jumlah"
-          ? `${kecStats[code]?.jumlah ?? 0} warga`
-          : (kecStats[code]?.kategoriDominan === "Tidak Ada Data" || !kecStats[code] || v < 0)
+          ? `${stat?.jumlah ?? 0} warga`
+          : (stat?.kategoriDominan === "Tidak Ada Data" || !stat || v < 0)
             ? "Tidak ada data"
-            : `${kecStats[code]?.kategoriDominan} (Skor: ${kecStats[code]?.skorDominan})`;
+            : `${stat?.kategoriDominan} (Skor: ${stat?.skorDominan})`;
 
         layer.bindTooltip(tooltipHtml([
           { bold:   `Kecamatan: ${name}` },
@@ -263,12 +245,9 @@ export function useGeoLayers({
     kecLayerRef.current = kecLayer;
     kecLayer.addTo(map);
 
-    // ── Legend ─────────────────────────────────────────────────────────────
-    rebuildLegend(map, breaksKec, currentMetric, isDarkRef.current);
-
     // ── Desa ───────────────────────────────────────────────────────────────
     const valsDesa  = (desaGeo.features || [])
-      .map(f => valueFor(desaStats[(f.properties as Record<string, string>)?.WADMKD], currentMetric))
+      .map(f => valueFor(desaStats[normalizeWilayahName((f.properties as Record<string, string>)?.WADMKD)], currentMetric))
       .filter(v => v !== 0 && !isNaN(v));
     const breaksDesa = quantileBreaks(valsDesa, 5);
     breaksDesaRef.current = breaksDesa;
@@ -279,15 +258,17 @@ export function useGeoLayers({
         const props   = f.properties as Record<string, string>;
         const name    = props?.WADMKD ?? "Unknown";
         const kecName = props?.WADMKC ?? "";
+        const statKey = normalizeWilayahName(name);
+        const stat    = desaStats[statKey];
         // Composite key — HARUS sama persis dengan yang ada di desaVisibleRef
         const compositeKey = `${kecName}:${name}`;
-        const v       = valueFor(desaStats[name], currentMetric);
+        const v       = valueFor(stat, currentMetric);
         const metLbl  = currentMetric === "jumlah" ? "Jumlah PKH" : "Graduasi Dominan";
         const vLbl    = currentMetric === "jumlah"
-          ? `${desaStats[name]?.jumlah ?? 0} warga`
-          : (desaStats[name]?.kategoriDominan === "Tidak Ada Data" || !desaStats[name] || v < 0)
+          ? `${stat?.jumlah ?? 0} warga`
+          : (stat?.kategoriDominan === "Tidak Ada Data" || !stat || v < 0)
             ? "Tidak ada data"
-            : `${desaStats[name]?.kategoriDominan} (Skor: ${desaStats[name]?.skorDominan})`;
+            : `${stat?.kategoriDominan} (Skor: ${stat?.skorDominan})`;
 
         layer.bindTooltip(tooltipHtml([
           { bold:   `Desa: ${name}` },
@@ -310,7 +291,7 @@ export function useGeoLayers({
         layer.on("click", () => {
           if (!desaVisibleRef.current.has(compositeKey)) return;
           const currentMasyarakat = masyarakatRef.current;
-          const wargaList = currentMasyarakat[name] ?? [];
+          const wargaList = currentMasyarakat[statKey] ?? [];
           onSelectWarga(wargaList);
           onSelectWilayah(`Desa/Kel. ${name}`);
         });
@@ -322,7 +303,7 @@ export function useGeoLayers({
     });
     desaLayerRef.current = desaLayer;
     desaLayer.addTo(map);
-  }, [mapRef, styleKec, styleDesa, rebuildLegend, onSelectWarga, onSelectWilayah, kecStats, desaStats, masyarakat]);
+  }, [mapRef, styleKec, styleDesa, onSelectWarga, onSelectWilayah, kecStats, desaStats, masyarakat]);
 
   // ── Re-style + fix pointer-events saat visibility berubah ────────────────
 
@@ -337,14 +318,6 @@ export function useGeoLayers({
     if (!layer) return;
     layer.eachLayer(l => applyDesaVisibility(l, breaksDesaRef.current, metricRef.current));
   }, [desaVisible, applyDesaVisibility]);
-
-  // ── Re-build legend saat isDark berubah ─────────────────────────────────
-  useEffect(() => {
-    const map = mapRef.current;
-    if (!map || breaksKecRef.current.length === 0) return;
-    rebuildLegend(map, breaksKecRef.current, metricRef.current, isDark);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isDark, rebuildLegend]);
 
   // ── Initial load (fetch + cache) ─────────────────────────────────────────
   useEffect(() => {

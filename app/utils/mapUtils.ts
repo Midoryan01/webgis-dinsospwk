@@ -5,6 +5,10 @@
 
 import type { MetricType } from "@/app/types";
 
+export function normalizeWilayahName(name: string | undefined): string {
+  return name?.trim().toLowerCase() ?? "";
+}
+
 /**
  * Hitung nilai metrik untuk sebuah record.
  * - "jumlah": mengembalikan jumlah penerima absolut

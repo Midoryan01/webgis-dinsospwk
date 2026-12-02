@@ -48,6 +48,7 @@ export async function GET(req: NextRequest) {
 
     const formatted = warga.map((w: any) => ({
       id: w.id,
+      desaId: w.desaId,
       nama: w.nama,
       alamat: w.alamat,
       aud: w.aud,

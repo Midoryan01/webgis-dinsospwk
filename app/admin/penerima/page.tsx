@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useTransition, useMemo } from "react";
+import { useState, useEffect, useTransition, useMemo, useRef } from "react";
 import * as XLSX from "xlsx";
 import { z } from "zod";
 import Pagination from "@/app/components/Pagination";
@@ -45,6 +45,7 @@ interface ParsedRow {
 // Interface untuk data Warga dari database
 interface WargaDb {
   id: number;
+  desaId: number;
   nama: string;
   alamat: string;
   aud: number;
@@ -99,6 +100,7 @@ function getNumCellStyle(
 export default function PenerimaPage() {
   const [activeTab, setActiveTab] = useState<"daftar" | "import">("daftar");
   const [wargaList, setWargaList] = useState<WargaDb[]>([]);
+  const [selectedWargaIds, setSelectedWargaIds] = useState<Set<number>>(new Set());
   const [loading, setLoading] = useState(true);
   const [isPending, startTransition] = useTransition();
 
@@ -155,6 +157,13 @@ export default function PenerimaPage() {
   // Delete Warga Modal State
   const [deletingWarga, setDeletingWarga] = useState<WargaDb | null>(null);
   const [deleteLoading, setDeleteLoading] = useState(false);
+  const [bulkDeleteTarget, setBulkDeleteTarget] = useState<
+    | { kind: "selected"; ids: number[] }
+    | { kind: "desa"; desaId: number; desaName: string; count: number }
+    | null
+  >(null);
+  const [bulkDeleteLoading, setBulkDeleteLoading] = useState(false);
+  const selectPageRef = useRef<HTMLInputElement>(null);
 
   const openEditModal = (w: WargaDb) => {
     setEditingWarga(w);
@@ -219,6 +228,7 @@ export default function PenerimaPage() {
       const result = await res.json();
       if (res.ok) {
         showToast("success", `Data warga ${deletingWarga.nama} berhasil dihapus.`);
+        setSelectedWargaIds(prev => new Set([...prev].filter(id => id !== deletingWarga.id)));
         setDeletingWarga(null);
         loadWarga();
       } else {
@@ -228,6 +238,36 @@ export default function PenerimaPage() {
       showToast("error", "Gagal menghubungi database.");
     } finally {
       setDeleteLoading(false);
+    }
+  };
+
+  const handleBulkDeleteConfirm = async () => {
+    if (!bulkDeleteTarget) return;
+    setBulkDeleteLoading(true);
+    try {
+      const body = bulkDeleteTarget.kind === "selected"
+        ? { scope: "selected", ids: bulkDeleteTarget.ids }
+        : { scope: "desa", desaId: bulkDeleteTarget.desaId };
+      const res = await fetch("/api/warga/bulk-delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const result = await res.json();
+      if (!res.ok) {
+        showToast("error", result.error || "Gagal menghapus data warga.");
+        return;
+      }
+
+      const location = bulkDeleteTarget.kind === "desa" ? ` dari Desa ${bulkDeleteTarget.desaName}` : "";
+      showToast("success", `${result.deletedCount} data warga berhasil dihapus${location}.`);
+      setSelectedWargaIds(new Set());
+      setBulkDeleteTarget(null);
+      await loadWarga();
+    } catch (err) {
+      showToast("error", "Gagal menghubungi database.");
+    } finally {
+      setBulkDeleteLoading(false);
     }
   };
 
@@ -372,6 +412,35 @@ export default function PenerimaPage() {
   }, [filteredAndSortedWarga, currentPage, pageSize]);
 
   const totalPages = pageSize === -1 ? 1 : Math.ceil(filteredAndSortedWarga.length / pageSize);
+
+  const selectedOnPage = paginatedWarga.filter(w => selectedWargaIds.has(w.id)).length;
+  const allPageSelected = paginatedWarga.length > 0 && selectedOnPage === paginatedWarga.length;
+  const somePageSelected = selectedOnPage > 0 && !allPageSelected;
+  const selectedDesa = filterDesa
+    ? wargaList.find(w => w.desa === filterDesa && (!filterKec || w.kecamatan === filterKec))
+    : undefined;
+  const selectedDesaCount = selectedDesa
+    ? wargaList.filter(w => w.desaId === selectedDesa.desaId).length
+    : 0;
+
+  useEffect(() => {
+    if (selectPageRef.current) selectPageRef.current.indeterminate = somePageSelected;
+  }, [somePageSelected]);
+
+  const handleSelectPage = (checked: boolean) => {
+    setSelectedWargaIds(prev => {
+      const next = new Set(prev);
+      paginatedWarga.forEach(w => checked ? next.add(w.id) : next.delete(w.id));
+      return next;
+    });
+  };
+
+  const handleSelectDesa = () => {
+    if (!selectedDesa) return;
+    const desaIds = wargaList.filter(w => w.desaId === selectedDesa.desaId).map(w => w.id);
+    setSelectedWargaIds(prev => new Set([...prev, ...desaIds]));
+    showToast("info", `${desaIds.length} warga Desa ${selectedDesa.desa} ditambahkan ke pilihan.`);
+  };
 
   // ── Paginated Import Rows
   const paginatedImportRows = useMemo(() => {
@@ -892,10 +961,73 @@ export default function PenerimaPage() {
             </div>
           </div>
 
+          {(selectedWargaIds.size > 0 || (selectedDesa && selectedDesaCount > 0)) && (
+            <div style={{
+              display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10,
+              padding: "10px 12px", marginBottom: 12, border: "1px solid var(--primary-border)",
+              borderRadius: 8, background: "var(--primary-light)",
+            }}>
+              <span style={{ fontSize: 13, fontWeight: 600, color: "var(--text)" }}>
+                {selectedWargaIds.size} warga dipilih
+              </span>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                {selectedDesa && selectedDesaCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setBulkDeleteTarget({
+                      kind: "desa", desaId: selectedDesa.desaId, desaName: selectedDesa.desa, count: selectedDesaCount,
+                    })}
+                    style={{ background: "transparent", border: "1px solid var(--error, #dc2626)", color: "var(--error, #dc2626)", borderRadius: 6, padding: "6px 10px", cursor: "pointer", fontSize: 12, fontWeight: 600 }}
+                  >
+                    Hapus seluruh Desa {selectedDesa.desa} ({selectedDesaCount})
+                  </button>
+                )}
+                {selectedDesa && selectedDesaCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleSelectDesa}
+                    style={{ background: "var(--surface)", border: "1px solid var(--border)", color: "var(--text)", borderRadius: 6, padding: "6px 10px", cursor: "pointer", fontSize: 12, fontWeight: 600 }}
+                  >
+                    Pilih semua warga desa
+                  </button>
+                )}
+                {selectedWargaIds.size > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedWargaIds(new Set())}
+                      style={{ background: "var(--surface)", border: "1px solid var(--border)", color: "var(--text-muted)", borderRadius: 6, padding: "6px 10px", cursor: "pointer", fontSize: 12, fontWeight: 600 }}
+                    >
+                      Batal pilih
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBulkDeleteTarget({ kind: "selected", ids: [...selectedWargaIds] })}
+                      style={{ background: "var(--error, #dc2626)", border: "none", color: "#fff", borderRadius: 6, padding: "6px 10px", cursor: "pointer", fontSize: 12, fontWeight: 600 }}
+                    >
+                      Hapus {selectedWargaIds.size} dipilih
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
           <div className="table-wrap" style={{ overflowX: "auto", border: "1px solid var(--border)", borderRadius: "8px 8px 0 0" }}>
             <table className="data-table" style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
               <thead>
                 <tr style={{ background: "var(--surface-2)", borderBottom: "1px solid var(--border)", userSelect: "none" }}>
+                  <th style={{ padding: "12px 10px", textAlign: "center", width: 40 }}>
+                    <input
+                      ref={selectPageRef}
+                      type="checkbox"
+                      checked={allPageSelected}
+                      onChange={e => handleSelectPage(e.target.checked)}
+                      aria-label="Pilih semua warga di halaman ini"
+                      title="Pilih semua warga di halaman ini"
+                      style={{ width: 15, height: 15, accentColor: "var(--primary)", cursor: "pointer" }}
+                    />
+                  </th>
                   <th onClick={() => handleSort("id")} style={{ padding: "12px 16px", textAlign: "left", cursor: "pointer" }} title="Klik untuk mengurutkan">
                     No {sortField === "id" ? (sortDirection === "asc" ? "▲" : "▼") : "↕"}
                   </th>
@@ -955,10 +1087,24 @@ export default function PenerimaPage() {
                         key={w.id}
                         style={{
                           borderBottom: "1px solid var(--border)",
-                          background:
-                            i % 2 === 0 ? "transparent" : "var(--surface-2)",
+                          background: selectedWargaIds.has(w.id)
+                            ? "var(--primary-light)"
+                            : i % 2 === 0 ? "transparent" : "var(--surface-2)",
                         }}
                       >
+                        <td style={{ padding: "12px 10px", textAlign: "center" }}>
+                          <input
+                            type="checkbox"
+                            checked={selectedWargaIds.has(w.id)}
+                            onChange={e => setSelectedWargaIds(prev => {
+                              const next = new Set(prev);
+                              e.target.checked ? next.add(w.id) : next.delete(w.id);
+                              return next;
+                            })}
+                            aria-label={`Pilih ${w.nama}`}
+                            style={{ width: 15, height: 15, accentColor: "var(--primary)", cursor: "pointer" }}
+                          />
+                        </td>
                         <td style={{ padding: "12px 16px" }}>
                           {globalIdx}
                         </td>
@@ -1771,6 +1917,39 @@ export default function PenerimaPage() {
                 style={{ background: "var(--error, #ef4444)", border: "none", color: "#fff", borderRadius: 8, padding: "8px 16px", cursor: "pointer", fontSize: 13, fontWeight: 600 }}
               >
                 {deleteLoading ? "Menghapus..." : "Ya, Hapus"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {bulkDeleteTarget && (
+        <div className="modal-overlay" style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 9999, padding: 16 }}>
+          <div className="modal" role="dialog" aria-modal="true" aria-labelledby="bulk-delete-title" style={{ background: "var(--surface)", border: "1px solid var(--border)", borderRadius: 12, width: "100%", maxWidth: 440, padding: 24, display: "flex", flexDirection: "column", gap: 16 }}>
+            <h3 id="bulk-delete-title" style={{ margin: 0, fontSize: 16, fontWeight: 700, color: "var(--error, #ef4444)" }}>
+              {bulkDeleteTarget.kind === "desa" ? `Hapus seluruh data Desa ${bulkDeleteTarget.desaName}?` : "Hapus warga yang dipilih?"}
+            </h3>
+            <p style={{ margin: 0, fontSize: 13, color: "var(--text-muted)", lineHeight: 1.5 }}>
+              {bulkDeleteTarget.kind === "desa"
+                ? `Semua ${bulkDeleteTarget.count} data warga dari Desa ${bulkDeleteTarget.desaName} akan dihapus.`
+                : `${bulkDeleteTarget.ids.length} data warga yang dipilih akan dihapus.`} Tindakan ini tidak dapat dibatalkan.
+            </p>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 8 }}>
+              <button
+                type="button"
+                onClick={() => setBulkDeleteTarget(null)}
+                disabled={bulkDeleteLoading}
+                style={{ background: "transparent", border: "1px solid var(--border)", color: "var(--text-muted)", borderRadius: 8, padding: "8px 16px", cursor: "pointer", fontSize: 13, fontWeight: 600 }}
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={handleBulkDeleteConfirm}
+                disabled={bulkDeleteLoading}
+                style={{ background: "var(--error, #ef4444)", border: "none", color: "#fff", borderRadius: 8, padding: "8px 16px", cursor: "pointer", fontSize: 13, fontWeight: 600 }}
+              >
+                {bulkDeleteLoading ? "Menghapus..." : "Ya, Hapus"}
               </button>
             </div>
           </div>
