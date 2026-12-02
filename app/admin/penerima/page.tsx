@@ -4,6 +4,9 @@ import { useState, useEffect, useTransition, useMemo, useRef } from "react";
 import * as XLSX from "xlsx";
 import { z } from "zod";
 import Pagination from "@/app/components/Pagination";
+import { KATEGORI_TEXT_COLOR } from "@/app/utils/komponenColors";
+import { resolveWilayah } from "@/app/utils/wilayah";
+import { KATEGORI_VALID, isSemuaKomponenKosong, masalahWarga } from "@/app/utils/masalahWarga";
 
 // ─── 1. Skema Validasi Zod untuk Import Warga ───────────────────────────────
 const wargaSchema = z.object({
@@ -11,8 +14,8 @@ const wargaSchema = z.object({
     .min(1, "Nama tidak boleh kosong.")
     .max(100, "Nama terlalu panjang.")
     .transform(val => val.trim().toUpperCase()),
+  // Alamat kosong = PERINGATAN (boleh di-push), dicek di validateImportRow
   alamat: z.string()
-    .min(1, "Alamat tidak boleh kosong.")
     .max(255, "Alamat terlalu panjang.")
     .transform(val => val.trim().toUpperCase()),
   kecamatan: z.string()
@@ -27,20 +30,75 @@ const wargaSchema = z.object({
   sma: z.coerce.number().int().nonnegative("SMA harus berupa angka >= 0."),
   disabilitas: z.coerce.number().int().nonnegative("Disabilitas harus berupa angka >= 0."),
   lansia: z.coerce.number().int().nonnegative("Lansia harus berupa angka >= 0."),
-  kategoriGraduasi: z.enum(["Rendah", "Sedang", "Tinggi"], {
-    message: "Graduasi harus Rendah, Sedang, atau Tinggi."
-  }),
+  // Kosong/tidak dikenali = PERINGATAN (boleh di-push, disimpan kosong), dicek di validateImportRow
+  kategoriGraduasi: z.union([z.enum(["Rendah", "Sedang", "Tinggi"]), z.literal("")]),
 });
 
 type WargaInput = z.infer<typeof wargaSchema>;
 
+// ─── Dua tingkat validasi import ────────────────────────────────────────────
+// ERROR      → status INVALID, TIDAK bisa di-push (nama kosong, wilayah tidak cocok, angka salah).
+// PERINGATAN → status PERINGATAN, BOLEH di-push; setelah tersimpan diberi highlight di tab Daftar
+//              (komponen kosong, kategori graduasi kosong, alamat kosong).
+const KOMPONEN_KOSONG_ERROR = "Semua komponen PKH kosong (AUD, SD, SMP, SMA, Disabilitas, Lansia).";
+const GRADUASI_KOSONG_WARNING = "kategoriGraduasi: Kategori Graduasi kosong/tidak dikenali — akan disimpan kosong.";
+const ALAMAT_KOSONG_WARNING = "alamat: Alamat kosong.";
+const WILAYAH_ERROR_PREFIX = "wilayah: ";
+
+/** Validasi satu baris import → ERROR (blokir) & PERINGATAN (boleh push). */
+function validateImportRow(raw: Record<string, unknown>): Pick<ParsedRow, "data" | "status" | "errors" | "warnings"> {
+  // Kategori di luar Rendah/Sedang/Tinggi diperlakukan sebagai kosong (PERINGATAN).
+  const kategoriRaw = String(raw.kategoriGraduasi ?? "");
+  const input: Record<string, unknown> = {
+    ...raw,
+    kategoriGraduasi: KATEGORI_VALID.includes(kategoriRaw) ? kategoriRaw : "",
+  };
+
+  const result = wargaSchema.safeParse(input);
+  const errors = result.success
+    ? []
+    : result.error.issues.map(err => `${err.path.join(".")}: ${err.message}`);
+
+  const warnings: string[] = [];
+  if (isSemuaKomponenKosong(input)) warnings.push(KOMPONEN_KOSONG_ERROR);
+  if (!input.kategoriGraduasi) warnings.push(GRADUASI_KOSONG_WARNING);
+  if (!String(input.alamat ?? "").trim()) warnings.push(ALAMAT_KOSONG_WARNING);
+
+  // PRD F4: pasangan kecamatan + desa harus ada di data master wilayah
+  const desaRaw = String(raw.desa ?? "").trim();
+  let data = result.success ? result.data : (input as WargaInput);
+  if (desaRaw) {
+    const wilayah = resolveWilayah(String(raw.kecamatan ?? ""), desaRaw);
+    if (wilayah.ok) {
+      data = { ...data, kecamatan: wilayah.kecamatan, desa: wilayah.desa }; // ejaan resmi
+    } else {
+      // Pesan wilayah lebih spesifik → buang error generik "kecamatan kosong"
+      const i = errors.findIndex(e => e.startsWith("kecamatan:"));
+      if (i >= 0) errors.splice(i, 1);
+      errors.push(`${WILAYAH_ERROR_PREFIX}${wilayah.error}`);
+    }
+  }
+
+  return {
+    data,
+    status: errors.length > 0 ? "INVALID" : warnings.length > 0 ? "PERINGATAN" : "VALID",
+    errors,
+    warnings,
+  };
+}
+
 interface ParsedRow {
   index: number;
   data: WargaInput;
-  status: "VALID" | "INVALID";
-  errors: string[];
+  /** VALID & PERINGATAN boleh di-push; INVALID tidak. */
+  status: "VALID" | "PERINGATAN" | "INVALID";
+  errors: string[];   // level ERROR (blokir)
+  warnings: string[]; // level PERINGATAN (boleh push)
   acc: boolean;
 }
+
+/** Baris boleh di-ACC & di-push jika tidak punya ERROR. */
+const isPushable = (r: ParsedRow) => r.status !== "INVALID";
 
 // Interface untuk data Warga dari database
 interface WargaDb {
@@ -61,11 +119,12 @@ interface WargaDb {
 
 type SortField = "id" | "nama" | "alamat" | "kecamatan" | "desa" | "aud" | "sd" | "smp" | "sma" | "disabilitas" | "lansia" | "kategoriGraduasi";
 
-// Warna indikator per kategori graduasi (konsisten di tabel & map)
+// Warna indikator per kategori graduasi (konsisten di tabel & map) — sumber: app/utils/komponenColors.ts
+// Rendah = hijau (AUD, SD) · Sedang = kuning/oranye (SMP, Disabilitas) · Tinggi = merah (SMA, Lansia)
 const GRAD_COLOR = {
-  Rendah:  { text: "#ef4444", bg: "rgba(239, 68, 68, 0.12)" },   // merah
-  Sedang:  { text: "#d97706", bg: "rgba(234, 179, 8, 0.15)" },    // kuning
-  Tinggi:  { text: "#16a34a", bg: "rgba(34, 197, 94, 0.15)" },    // hijau
+  Rendah:  { text: KATEGORI_TEXT_COLOR.Rendah, bg: "rgba(34, 197, 94, 0.15)" },  // hijau
+  Sedang:  { text: KATEGORI_TEXT_COLOR.Sedang, bg: "rgba(234, 179, 8, 0.15)" },  // kuning/oranye
+  Tinggi:  { text: KATEGORI_TEXT_COLOR.Tinggi, bg: "rgba(239, 68, 68, 0.12)" },  // merah
   default: { text: "var(--text-muted, #64748b)", bg: "transparent" },
 } as const;
 
@@ -111,6 +170,7 @@ export default function PenerimaPage() {
   const [filterDesa, setFilterDesa] = useState("");
   const [filterGraduasi, setFilterGraduasi] = useState("");
   const [filterKomponen, setFilterKomponen] = useState(""); // "" | "aud" | "sd" | "smp" | "sma" | "disabilitas" | "lansia" | "ada"
+  const [filterStatusData, setFilterStatusData] = useState(""); // "" | "bermasalah" | "lengkap"
 
   // Sorting states
   const [sortField, setSortField] = useState<SortField | null>("nama");
@@ -131,7 +191,6 @@ export default function PenerimaPage() {
   const [editingData, setEditingData] = useState<WargaInput | null>(null);
   const [pushStatus, setPushStatus] = useState<"idle" | "loading" | "success" | "error">("idle");
   const [errorMessage, setErrorMessage] = useState("");
-  const [desaToKecMap, setDesaToKecMap] = useState<Record<string, string>>({});
 
   // Toast / Notifikasi
   const [toast, setToast] = useState<{ type: "success" | "error" | "info"; message: string } | null>(null);
@@ -191,6 +250,7 @@ export default function PenerimaPage() {
     if (!editForm.alamat.trim()) errs.alamat = "Alamat lengkap wajib diisi.";
     if (!editForm.kecamatan) errs.kecamatan = "Kecamatan wajib diisi.";
     if (!editForm.desa.trim()) errs.desa = "Desa/Kelurahan wajib diisi.";
+    if (!KATEGORI_VALID.includes(editForm.kategoriGraduasi)) errs.kategoriGraduasi = "Kategori Graduasi wajib dipilih.";
     if (Object.keys(errs).length > 0) {
       setEditFormErrors(errs);
       return;
@@ -291,18 +351,7 @@ export default function PenerimaPage() {
 
   useEffect(() => {
     loadWarga();
-    fetch("/api/desa")
-      .then(res => res.json())
-      .then(data => {
-        if (Array.isArray(data)) {
-          const mapping: Record<string, string> = {};
-          data.forEach((item: any) => {
-            mapping[item.desa.toLowerCase().trim()] = item.kecamatan;
-          });
-          setDesaToKecMap(mapping);
-        }
-      })
-      .catch(err => console.error("Gagal memuat mapping desa-kecamatan:", err));
+    // Pencocokan desa → kecamatan kini memakai data master wilayah (resolveWilayah, PRD F4).
   }, []);
 
   const showToast = (type: "success" | "error" | "info", message: string) => {
@@ -332,6 +381,7 @@ export default function PenerimaPage() {
     setFilterDesa("");
     setFilterGraduasi("");
     setFilterKomponen("");
+    setFilterStatusData("");
     setSortField("nama");
     setSortDirection("asc");
     setCurrentPage(1);
@@ -344,21 +394,34 @@ export default function PenerimaPage() {
     filterDesa ||
     filterGraduasi ||
     filterKomponen ||
+    filterStatusData ||
     (sortField && sortField !== "nama") ||
     sortDirection !== "asc"
   );
+
+  // Jumlah data tersimpan yang bermasalah (level PERINGATAN) → label filter "Status Data"
+  const jumlahBermasalah = useMemo(() => wargaList.filter(w => masalahWarga(w).length > 0).length, [wargaList]);
 
   // ── Helper List filter
   const uniqueKecamatans = useMemo(() => {
     return Array.from(new Set(wargaList.map(w => w.kecamatan))).sort();
   }, [wargaList]);
 
+  // Opsi filter desa: value = "kecamatan::desa" agar desa bernama sama di kecamatan
+  // berbeda (mis. Citalang) tetap terpisah (PRD F4). Nama kecamatan ditampilkan bila nama desa ganda.
   const uniqueDesas = useMemo(() => {
-    let filtered = wargaList;
-    if (filterKec) {
-      filtered = filtered.filter(w => w.kecamatan === filterKec);
-    }
-    return Array.from(new Set(filtered.map(w => w.desa))).sort();
+    const filtered = filterKec ? wargaList.filter(w => w.kecamatan === filterKec) : wargaList;
+    const pairs = new Map<string, { value: string; desa: string; kecamatan: string }>();
+    filtered.forEach(w => {
+      const value = `${w.kecamatan}::${w.desa}`;
+      if (!pairs.has(value)) pairs.set(value, { value, desa: w.desa, kecamatan: w.kecamatan });
+    });
+    const list = [...pairs.values()];
+    const nameCount = new Map<string, number>();
+    list.forEach(p => nameCount.set(p.desa, (nameCount.get(p.desa) ?? 0) + 1));
+    return list
+      .map(p => ({ value: p.value, label: (nameCount.get(p.desa) ?? 0) > 1 ? `${p.desa} (Kec. ${p.kecamatan})` : p.desa }))
+      .sort((a, b) => a.label.localeCompare(b.label, "id"));
   }, [wargaList, filterKec]);
 
   // ── Filter & Sorting Calculation
@@ -367,7 +430,7 @@ export default function PenerimaPage() {
       const matchNama = !searchNama || w.nama.toLowerCase().includes(searchNama.toLowerCase().trim());
       const matchAlamat = !searchAlamat || w.alamat.toLowerCase().includes(searchAlamat.toLowerCase().trim());
       const matchKec = !filterKec || w.kecamatan === filterKec;
-      const matchDesa = !filterDesa || w.desa === filterDesa;
+      const matchDesa = !filterDesa || `${w.kecamatan}::${w.desa}` === filterDesa;
       const matchGraduasi = !filterGraduasi || w.kategoriGraduasi === filterGraduasi;
 
       let matchKomponen = true;
@@ -379,7 +442,11 @@ export default function PenerimaPage() {
       else if (filterKomponen === "lansia") matchKomponen = w.lansia > 0;
       else if (filterKomponen === "ada") matchKomponen = (w.aud + w.sd + w.smp + w.sma + w.disabilitas + w.lansia) > 0;
 
-      return matchNama && matchAlamat && matchKec && matchDesa && matchGraduasi && matchKomponen;
+      const bermasalah = masalahWarga(w).length > 0;
+      const matchStatusData =
+        !filterStatusData || (filterStatusData === "bermasalah" ? bermasalah : !bermasalah);
+
+      return matchNama && matchAlamat && matchKec && matchDesa && matchGraduasi && matchKomponen && matchStatusData;
     });
 
     if (sortField) {
@@ -397,12 +464,12 @@ export default function PenerimaPage() {
     }
 
     return result;
-  }, [wargaList, searchNama, searchAlamat, filterKec, filterDesa, filterGraduasi, filterKomponen, sortField, sortDirection]);
+  }, [wargaList, searchNama, searchAlamat, filterKec, filterDesa, filterGraduasi, filterKomponen, filterStatusData, sortField, sortDirection]);
 
   // Reset current page when filters change
   useEffect(() => {
     setCurrentPage(1);
-  }, [searchNama, searchAlamat, filterKec, filterDesa, filterGraduasi, filterKomponen, sortField, sortDirection]);
+  }, [searchNama, searchAlamat, filterKec, filterDesa, filterGraduasi, filterKomponen, filterStatusData, sortField, sortDirection]);
 
   // ── Paginated Warga Slicing
   const paginatedWarga = useMemo(() => {
@@ -417,7 +484,7 @@ export default function PenerimaPage() {
   const allPageSelected = paginatedWarga.length > 0 && selectedOnPage === paginatedWarga.length;
   const somePageSelected = selectedOnPage > 0 && !allPageSelected;
   const selectedDesa = filterDesa
-    ? wargaList.find(w => w.desa === filterDesa && (!filterKec || w.kecamatan === filterKec))
+    ? wargaList.find(w => `${w.kecamatan}::${w.desa}` === filterDesa)
     : undefined;
   const selectedDesaCount = selectedDesa
     ? wargaList.filter(w => w.desaId === selectedDesa.desaId).length
@@ -450,6 +517,30 @@ export default function PenerimaPage() {
   }, [importRows, importPage, importPageSize]);
 
   const totalImportPages = importPageSize === -1 ? 1 : Math.ceil(importRows.length / importPageSize);
+
+  // Rincian alasan INVALID: jumlah baris per alasan (satu baris bisa punya >1 alasan).
+  // Rincian alasan INVALID (errors) & PERINGATAN (warnings): jumlah baris per alasan.
+  const [invalidBreakdown, warningBreakdown] = useMemo(() => {
+    const LABEL: Record<string, string> = {
+      nama: "Nama", alamat: "Alamat kosong", kecamatan: "Kecamatan", desa: "Desa",
+      aud: "AUD", sd: "SD", smp: "SMP", sma: "SMA", disabilitas: "Disabilitas", lansia: "Lansia",
+      kategoriGraduasi: "Graduasi kosong",
+      wilayah: "Kecamatan/Desa tidak cocok",
+    };
+    const label = (m: string) =>
+      m === KOMPONEN_KOSONG_ERROR ? "Komponen kosong" : LABEL[m.split(":")[0]] ?? m.split(":")[0];
+    const tally = (pick: (r: ParsedRow) => string[]) => {
+      const counts = new Map<string, number>();
+      for (const row of importRows) {
+        new Set(pick(row).map(label)).forEach(r => counts.set(r, (counts.get(r) ?? 0) + 1));
+      }
+      return [...counts.entries()].sort((a, b) => b[1] - a[1]);
+    };
+    return [
+      tally(r => (r.status === "INVALID" ? r.errors : [])),
+      tally(r => (r.status === "PERINGATAN" ? r.warnings : [])),
+    ];
+  }, [importRows]);
 
   useEffect(() => {
     setImportPage(1);
@@ -495,39 +586,38 @@ export default function PenerimaPage() {
         }
 
         // Map dan Validasi tiap baris
-        const parsed: ParsedRow[] = rawJson.map((row: any, idx) => {
-          const mapped = mapExcelRowToWarga(row);
-
-          // Debug log per baris
-          console.log(`[IMPORT_ROW ${idx + 1}] Nama: ${mapped.nama}`);
-          console.log(`  AUD: ${mapped.aud}, SD: ${mapped.sd}, SMP: ${mapped.smp}, SMA: ${mapped.sma}, DISABILITAS: ${mapped.disabilitas}, LANSIA: ${mapped.lansia}`);
-          console.log(`  Kategori Excel: ${mapped.kategoriGraduasi}`);
-
-          const result = wargaSchema.safeParse(mapped);
-
-          let status: "VALID" | "INVALID" = "VALID";
-          let errors: string[] = [];
-
-          if (!result.success) {
-            status = "INVALID";
-            errors = result.error.issues.map(err => `${err.path.join(".")}: ${err.message}`);
-          }
-
-          if (result.success) {
-            console.log(`  Kategori yang disimpan: ${result.data.kategoriGraduasi}`);
-          }
-
+        const validated: ParsedRow[] = rawJson.map((row: any, idx) => {
+          const { data, status, errors, warnings } = validateImportRow(mapExcelRowToWarga(row));
           return {
             index: idx,
-            data: result.success ? result.data : (mapped as WargaInput),
+            data,
             status,
             errors,
-            acc: result.success, // Auto ACC jika data valid
+            warnings,
+            // Auto ACC hanya untuk VALID. PERINGATAN harus dicentang manual oleh operator
+            // (tetap boleh di-push); INVALID tidak bisa dicentang sama sekali.
+            acc: status === "VALID",
           };
         });
 
+        // Urutan: INVALID → PERINGATAN → VALID (urutan asli dipertahankan di tiap kelompok).
+        // Index disusun ulang karena index dipakai sebagai posisi array.
+        const rank = (r: ParsedRow) => (r.status === "INVALID" ? 0 : r.status === "PERINGATAN" ? 1 : 2);
+        const parsed = [...validated]
+          .sort((a, b) => rank(a) - rank(b))
+          .map((r, i) => ({ ...r, index: i }));
+        const jumlahInvalid = parsed.filter(r => r.status === "INVALID").length;
+        const jumlahPeringatan = parsed.filter(r => r.status === "PERINGATAN").length;
+
         setImportRows(parsed);
-        showToast("info", `Berhasil memuat ${parsed.length} baris dari Excel.`);
+        if (jumlahInvalid > 0 || jumlahPeringatan > 0) {
+          showToast(
+            "error",
+            `Memuat ${parsed.length} baris: ${jumlahInvalid} INVALID (tidak bisa di-push), ${jumlahPeringatan} PERINGATAN (tetap bisa di-push). Ditampilkan paling atas.`,
+          );
+        } else {
+          showToast("info", `Berhasil memuat ${parsed.length} baris dari Excel.`);
+        }
       } catch (err) {
         showToast("error", "Gagal memproses file excel. Pastikan format benar.");
       }
@@ -551,7 +641,10 @@ export default function PenerimaPage() {
     const desaVal = String(getVal(["desa", "kelurahan", "village"])).trim();
     let kecVal = String(getVal(["kecamatan", "subdistrict"])).trim();
     if (!kecVal && desaVal) {
-      kecVal = desaToKecMap[desaVal.toLowerCase()] || "";
+      // Isi otomatis hanya jika nama desa unik di data master (PRD F4).
+      // Desa bernama ganda (mis. Citalang) dibiarkan kosong → ditandai INVALID.
+      const wilayah = resolveWilayah("", desaVal);
+      kecVal = wilayah.ok ? wilayah.kecamatan : "";
     }
 
     // Ambil Kategori GRADUASI langsung dari Excel — JANGAN kalkulasi ulang
@@ -582,8 +675,9 @@ export default function PenerimaPage() {
   // ── Download Template Excel
   const downloadTemplate = () => {
     const wsData = [
-      [ "NO", "PENGURUS", "ALAMAT", "AUD", "SD", "SMP", "SMA", "DISABILITAS", "LANSIA", "KELURAHAN", "Kategori GRADUASI"],
-      [ 1, "ACEM", "KP PANGUPUKAN RT 001 RW 001", 0, 0, 0, 0, 0, 1, "MUNJULJAYA", "Sedang"]
+      // KECAMATAN wajib untuk desa bernama ganda (mis. Citalang di Purwakarta & Tegalwaru) — PRD F4
+      [ "NO", "PENGURUS", "ALAMAT", "AUD", "SD", "SMP", "SMA", "DISABILITAS", "LANSIA", "KECAMATAN", "KELURAHAN", "Kategori GRADUASI"],
+      [ 1, "ACEM", "KP PANGUPUKAN RT 001 RW 001", 0, 0, 0, 0, 0, 1, "PURWAKARTA", "MUNJULJAYA", "Sedang"]
     ];
     const wb = XLSX.utils.book_new();
     const ws = XLSX.utils.aoa_to_sheet(wsData);
@@ -618,23 +712,16 @@ export default function PenerimaPage() {
   const saveEditRow = (idx: number) => {
     if (!editingData) return;
 
-    const result = wargaSchema.safeParse(editingData);
+    const { data, status, errors, warnings } = validateImportRow(editingData);
     const updated = [...importRows];
-    
-    let status: "VALID" | "INVALID" = "VALID";
-    let errors: string[] = [];
-
-    if (!result.success) {
-      status = "INVALID";
-      errors = result.error.issues.map(err => `${err.path.join(".")}: ${err.message}`);
-    }
 
     updated[idx] = {
       ...updated[idx],
-      data: result.success ? result.data : editingData,
+      data,
       status,
       errors,
-      acc: result.success ? updated[idx].acc : false, // Reset ACC jika menjadi invalid
+      warnings,
+      acc: status !== "INVALID" ? updated[idx].acc : false, // Reset ACC jika menjadi invalid
     };
 
     setImportRows(updated);
@@ -668,7 +755,7 @@ export default function PenerimaPage() {
 
   const toggleSelectAllValid = (checked: boolean) => {
     const updated = importRows.map(row => {
-      if (row.status === "VALID") {
+      if (isPushable(row)) {
         return { ...row, acc: checked };
       }
       return row;
@@ -678,9 +765,9 @@ export default function PenerimaPage() {
 
   // ── Push data valid ke Database via API
   const pushToDatabase = async () => {
-    const approvedRows = importRows.filter(r => r.acc && r.status === "VALID").map(r => r.data);
+    const approvedRows = importRows.filter(r => r.acc && isPushable(r)).map(r => r.data);
     if (approvedRows.length === 0) {
-      showToast("error", "Tidak ada baris data VALID yang dicentang ACC.");
+      showToast("error", "Tidak ada baris VALID/PERINGATAN yang dicentang ACC.");
       return;
     }
 
@@ -763,7 +850,7 @@ export default function PenerimaPage() {
     }
   };
 
-  const allValidAccSelected = importRows.length > 0 && importRows.filter(r => r.status === "VALID").every(r => r.acc);
+  const allValidAccSelected = importRows.length > 0 && importRows.filter(isPushable).every(r => r.acc);
 
   return (
     <div style={{ padding: "0 8px", fontFamily: "'Inter', sans-serif" }}>
@@ -922,7 +1009,7 @@ export default function PenerimaPage() {
                   style={{ width: "100%", border: "1px solid var(--border)", borderRadius: 6, padding: "6px 10px", background: "var(--surface)", fontSize: 12.5, color: "var(--text)", outline: "none" }}
                 >
                   <option value="">Semua Desa/Kel.</option>
-                  {uniqueDesas.map(d => <option key={d} value={d}>{d}</option>)}
+                  {uniqueDesas.map(d => <option key={d.value} value={d.value}>{d.label}</option>)}
                 </select>
               </div>
 
@@ -956,6 +1043,22 @@ export default function PenerimaPage() {
                   <option value="sma">Memiliki SMA</option>
                   <option value="disabilitas">Memiliki Disabilitas</option>
                   <option value="lansia">Memiliki Lansia</option>
+                </select>
+              </div>
+
+              {/* Filter Status Data — data PERINGATAN yang di-push dari import */}
+              <div>
+                <label style={{ display: "block", fontSize: 11.5, fontWeight: 600, color: jumlahBermasalah > 0 ? "#b45309" : "var(--text-muted)", marginBottom: 4 }}>
+                  Status Data{jumlahBermasalah > 0 ? ` (${jumlahBermasalah} bermasalah)` : ""}
+                </label>
+                <select
+                  value={filterStatusData}
+                  onChange={e => setFilterStatusData(e.target.value)}
+                  style={{ width: "100%", border: "1px solid var(--border)", borderRadius: 6, padding: "6px 10px", background: "var(--surface)", fontSize: 12.5, color: "var(--text)", outline: "none" }}
+                >
+                  <option value="">Semua Data</option>
+                  <option value="bermasalah">Data bermasalah (highlight kuning)</option>
+                  <option value="lengkap">Data lengkap</option>
                 </select>
               </div>
             </div>
@@ -1022,7 +1125,9 @@ export default function PenerimaPage() {
                       ref={selectPageRef}
                       type="checkbox"
                       checked={allPageSelected}
-                      onChange={e => handleSelectPage(e.target.checked)}
+                      // Jika sebagian/semua sudah terpilih ("−" atau ✓) → klik = hapus pilihan halaman ini.
+                      // Browser menganggap klik pada "−" sebagai centang, jadi status dihitung sendiri.
+                      onChange={() => handleSelectPage(!(allPageSelected || somePageSelected))}
                       aria-label="Pilih semua warga di halaman ini"
                       title="Pilih semua warga di halaman ini"
                       style={{ width: 15, height: 15, accentColor: "var(--primary)", cursor: "pointer" }}
@@ -1082,13 +1187,18 @@ export default function PenerimaPage() {
                   paginatedWarga.map((w, i) => {
                     const globalIdx = pageSize === -1 ? i + 1 : (currentPage - 1) * pageSize + i + 1;
                     const kat = w.kategoriGraduasi;
+                    const masalah = masalahWarga(w); // highlight kuning jika ada
                     return (
                       <tr
                         key={w.id}
+                        title={masalah.length > 0 ? `Data bermasalah: ${masalah.join(", ")}` : undefined}
                         style={{
                           borderBottom: "1px solid var(--border)",
+                          boxShadow: masalah.length > 0 ? "inset 3px 0 0 #f59e0b" : undefined,
                           background: selectedWargaIds.has(w.id)
                             ? "var(--primary-light)"
+                            : masalah.length > 0
+                            ? "rgba(245, 158, 11, 0.10)"
                             : i % 2 === 0 ? "transparent" : "var(--surface-2)",
                         }}
                       >
@@ -1111,6 +1221,18 @@ export default function PenerimaPage() {
 
                         <td style={{ padding: "12px 16px", fontWeight: 600 }}>
                           {w.nama}
+                          {masalah.length > 0 && (
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 4 }}>
+                              {masalah.map(m => (
+                                <span key={m} style={{
+                                  fontSize: 10, fontWeight: 700, padding: "2px 6px", borderRadius: 4,
+                                  background: "rgba(245, 158, 11, 0.18)", color: "#b45309",
+                                }}>
+                                  ⚠ {m}
+                                </span>
+                              ))}
+                            </div>
+                          )}
                         </td>
 
                         <td style={{ padding: "12px 16px" }}>
@@ -1297,17 +1419,31 @@ export default function PenerimaPage() {
                 <div>
                   <h3 style={{ fontSize: 16, fontWeight: 700, margin: 0 }}>Preview & Validasi Data</h3>
                   <p style={{ fontSize: 12.5, color: "var(--text-muted)", margin: "4px 0 0" }}>
-                    Total data: <strong style={{color:"var(--text)"}}>{importRows.length}</strong> | Valid: <strong style={{color:"var(--success, #15803d)"}}>{importRows.filter(r => r.status === "VALID").length}</strong> | Invalid: <strong style={{color:"var(--error, #b91c1c)"}}>{importRows.filter(r => r.status === "INVALID").length}</strong>
+                    Total data: <strong style={{color:"var(--text)"}}>{importRows.length}</strong> | Valid: <strong style={{color:"var(--success, #15803d)"}}>{importRows.filter(r => r.status === "VALID").length}</strong> | Peringatan: <strong style={{color:"#b45309"}}>{importRows.filter(r => r.status === "PERINGATAN").length}</strong>
+                    {warningBreakdown.length > 0 && (
+                      <span style={{ color: "#b45309" }}>
+                        {" "}({warningBreakdown.map(([alasan, n]) => `${alasan}: ${n}`).join(" · ")})
+                      </span>
+                    )}
+                    {" "}| Invalid: <strong style={{color:"var(--error, #b91c1c)"}}>{importRows.filter(r => r.status === "INVALID").length}</strong>
+                    {invalidBreakdown.length > 0 && (
+                      <span style={{ color: "var(--error, #b91c1c)" }}>
+                        {" "}({invalidBreakdown.map(([alasan, n]) => `${alasan}: ${n}`).join(" · ")})
+                      </span>
+                    )}
+                  </p>
+                  <p style={{ fontSize: 11.5, color: "var(--text-muted)", margin: "2px 0 0" }}>
+                    PERINGATAN tetap bisa di-push (akan diberi highlight kuning di tab Daftar). INVALID tidak bisa di-push.
                   </p>
                 </div>
                 <div>
                   <button
                     onClick={pushToDatabase}
-                    disabled={pushStatus === "loading" || importRows.filter(r => r.acc && r.status === "VALID").length === 0}
+                    disabled={pushStatus === "loading" || importRows.filter(r => r.acc && isPushable(r)).length === 0}
                     style={{
                       background: "var(--success, #15803d)", color: "#fff", border: "none", borderRadius: 8,
                       padding: "10px 20px", fontWeight: 700, fontSize: 13.5, cursor: pushStatus === "loading" ? "not-allowed" : "pointer",
-                      opacity: (pushStatus === "loading" || importRows.filter(r => r.acc && r.status === "VALID").length === 0) ? 0.65 : 1,
+                      opacity: (pushStatus === "loading" || importRows.filter(r => r.acc && isPushable(r)).length === 0) ? 0.65 : 1,
                       display: "flex", alignItems: "center", gap: 8, transition: "opacity 0.2s"
                     }}
                   >
@@ -1322,8 +1458,8 @@ export default function PenerimaPage() {
                       }} />
                     )}
                     {pushStatus === "loading"
-                      ? `Menyimpan ${importRows.filter(r => r.acc && r.status === "VALID").length} data...`
-                      : `Push ke Database (${importRows.filter(r => r.acc && r.status === "VALID").length} Baris)`}
+                      ? `Menyimpan ${importRows.filter(r => r.acc && isPushable(r)).length} data...`
+                      : `Push ke Database (${importRows.filter(r => r.acc && isPushable(r)).length} Baris)`}
                   </button>
                 </div>
               </div>
@@ -1397,10 +1533,19 @@ export default function PenerimaPage() {
                           statusColor = "#3b82f6";
                           statusBg = "rgba(59, 130, 246, 0.12)";
                         }
+                      } else if (row.status === "PERINGATAN") {
+                        // Boleh di-push, tapi ditandai kuning
+                        statusColor = "#b45309";
+                        statusBg = "rgba(245, 158, 11, 0.18)";
                       }
 
                       return (
-                        <tr key={row.index} style={{ borderBottom: "1px solid var(--border)", background: row.status === "INVALID" ? "rgba(239, 68, 68, 0.03)" : "transparent" }}>
+                        <tr key={row.index} style={{
+                          borderBottom: "1px solid var(--border)",
+                          background: row.status === "INVALID"
+                            ? "rgba(239, 68, 68, 0.03)"
+                            : row.status === "PERINGATAN" ? "rgba(245, 158, 11, 0.07)" : "transparent",
+                        }}>
                           {/* ACC Checkbox */}
                           <td style={{ padding: "10px 14px", textAlign: "center" }}>
                             <input
@@ -1427,6 +1572,14 @@ export default function PenerimaPage() {
                                   lineHeight: 1.3, wordBreak: "break-word"
                                 }}>
                                   {row.errors.map((e, idx) => <div key={idx}>• {e}</div>)}
+                                </div>
+                              )}
+                              {row.warnings.length > 0 && (
+                                <div style={{
+                                  fontSize: 10.5, color: "#b45309", marginTop: 4, maxWidth: 160,
+                                  lineHeight: 1.3, wordBreak: "break-word"
+                                }}>
+                                  {row.warnings.map((e, idx) => <div key={idx}>• {e}</div>)}
                                 </div>
                               )}
                             </div>
@@ -1576,10 +1729,11 @@ export default function PenerimaPage() {
                           <td style={{ padding: "10px 14px", textAlign: "center" }}>
                             {isEditing ? (
                               <select
-                                value={editingData?.kategoriGraduasi || "Sedang"}
+                                value={editingData?.kategoriGraduasi ?? ""}
                                 onChange={e => handleEditFieldChange("kategoriGraduasi", e.target.value)}
                                 style={{ padding: "4px 4px", borderRadius: 4, border: "1px solid var(--border)", fontSize: 12 }}
                               >
+                                <option value="">(kosong)</option>
                                 <option value="Rendah">Rendah</option>
                                 <option value="Sedang">Sedang</option>
                                 <option value="Tinggi">Tinggi</option>
@@ -1587,10 +1741,11 @@ export default function PenerimaPage() {
                             ) : (
                               <span style={{
                                 padding: "3px 6px", borderRadius: 4, fontSize: 11, fontWeight: 700,
-                                background: row.data.kategoriGraduasi === "Tinggi" ? "rgba(34, 197, 94, 0.12)" : row.data.kategoriGraduasi === "Sedang" ? "rgba(234, 179, 8, 0.12)" : "rgba(239, 68, 68, 0.12)",
-                                color: row.data.kategoriGraduasi === "Tinggi" ? "#16a34a" : row.data.kategoriGraduasi === "Sedang" ? "#d97706" : "#ef4444"
+                                // Rendah = hijau, Sedang = kuning/oranye, Tinggi = merah (sama dengan peta & PRD F3)
+                                background: (GRAD_COLOR[row.data.kategoriGraduasi as keyof typeof GRAD_COLOR] ?? { bg: "rgba(245, 158, 11, 0.18)" }).bg,
+                                color: (GRAD_COLOR[row.data.kategoriGraduasi as keyof typeof GRAD_COLOR] ?? { text: "#b45309" }).text,
                               }}>
-                                {row.data.kategoriGraduasi}
+                                {row.data.kategoriGraduasi || "-"}
                               </span>
                             )}
                           </td>
@@ -1877,10 +2032,13 @@ export default function PenerimaPage() {
                     onChange={e => setEditForm({ ...editForm, kategoriGraduasi: e.target.value })}
                     style={{ width: "100%", padding: "8px 12px", border: "1px solid var(--border)", borderRadius: 8, background: "var(--surface-2)", color: "var(--text)", fontSize: 13 }}
                   >
+                    {/* Data import bisa punya kategori kosong (PERINGATAN) → wajib dipilih saat edit */}
+                    <option value="" disabled>-- Pilih Kategori --</option>
                     <option value="Rendah">Rendah</option>
                     <option value="Sedang">Sedang</option>
                     <option value="Tinggi">Tinggi</option>
                   </select>
+                  {editFormErrors.kategoriGraduasi && <span style={{ color: "var(--error, #ef4444)", fontSize: 11, marginTop: 4, display: "block" }}>{editFormErrors.kategoriGraduasi}</span>}
                 </div>
               </div>
               <div className="modal-foot" style={{ display: "flex", justifyContent: "flex-end", gap: 10, padding: "16px 24px", borderTop: "1px solid var(--border)" }}>
@@ -1985,7 +2143,7 @@ export default function PenerimaPage() {
                 Sedang Menyimpan Data...
               </p>
               <p style={{ fontSize: 12.5, color: "var(--text-muted, #64748b)", margin: 0 }}>
-                Memproses {importRows.filter(r => r.acc && r.status === "VALID").length} baris data ke MySQL.
+                Memproses {importRows.filter(r => r.acc && isPushable(r)).length} baris data ke MySQL.
                 <br />Mohon jangan tutup halaman ini.
               </p>
             </div>

@@ -3,6 +3,8 @@ import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { verifyToken } from "@/lib/auth";
 import { hitungDanSimpanRekapDesa } from "@/lib/rekapGraduasi";
+import { getOrCreateDesaId } from "@/lib/wilayahDb";
+import { resolveWilayah } from "@/app/utils/wilayah";
 
 const updateWargaSchema = z.object({
   nama: z.string().min(1, "Nama wajib diisi."),
@@ -66,25 +68,12 @@ export async function PUT(
       kategoriGraduasi,
     } = parseResult.data;
 
-    // Resolve Kecamatan
-    let kecObj = await prisma.kecamatan.findUnique({
-      where: { nama: kecamatan.trim() },
-    });
-    if (!kecObj) {
-      kecObj = await prisma.kecamatan.create({
-        data: { nama: kecamatan.trim() },
-      });
+    // Resolve Desa berdasarkan PASANGAN kecamatan + desa (PRD F4)
+    const wilayah = resolveWilayah(kecamatan, desa);
+    if (!wilayah.ok) {
+      return NextResponse.json({ error: wilayah.error }, { status: 400 });
     }
-
-    // Resolve Desa
-    let desaObj = await prisma.desa.findUnique({
-      where: { nama: desa.trim() },
-    });
-    if (!desaObj) {
-      desaObj = await prisma.desa.create({
-        data: { nama: desa.trim(), kecamatanId: kecObj.id },
-      });
-    }
+    const desaObj = { id: await getOrCreateDesaId(wilayah.kecamatan, wilayah.desa) };
 
     const oldDesaId = existingWarga.desaId;
     const newDesaId = desaObj.id;

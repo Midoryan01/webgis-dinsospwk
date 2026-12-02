@@ -20,6 +20,7 @@ import {
   quantileBreaks,
   getColorFor,
   normalizeWilayahName,
+  desaKey,
   STROKE_KEC,
   STROKE_DESA,
 } from "@/app/utils/mapUtils";
@@ -141,7 +142,7 @@ export function useGeoLayers({
     const compositeKey = `${kec}:${name}`;
     const visible = desaVisibleRef.current.has(compositeKey);
     if (!visible) return { opacity: 0, fillOpacity: 0, weight: 0 };
-    const v = valueFor(desaStats[normalizeWilayahName(name)], currentMetric);
+    const v = valueFor(desaStats[desaKey(kec, name)], currentMetric);
     return { color: STROKE_DESA, weight: 1.5, fillColor: getColorFor(v, breaks, currentMetric), fillOpacity: 0.72, opacity: 1 };
   }, [desaStats]);
 
@@ -247,7 +248,10 @@ export function useGeoLayers({
 
     // ── Desa ───────────────────────────────────────────────────────────────
     const valsDesa  = (desaGeo.features || [])
-      .map(f => valueFor(desaStats[normalizeWilayahName((f.properties as Record<string, string>)?.WADMKD)], currentMetric))
+      .map(f => {
+        const p = f.properties as Record<string, string>;
+        return valueFor(desaStats[desaKey(p?.WADMKC, p?.WADMKD)], currentMetric);
+      })
       .filter(v => v !== 0 && !isNaN(v));
     const breaksDesa = quantileBreaks(valsDesa, 5);
     breaksDesaRef.current = breaksDesa;
@@ -258,7 +262,8 @@ export function useGeoLayers({
         const props   = f.properties as Record<string, string>;
         const name    = props?.WADMKD ?? "Unknown";
         const kecName = props?.WADMKC ?? "";
-        const statKey = normalizeWilayahName(name);
+        // Key statistik = pasangan kecamatan::desa (PRD F4)
+        const statKey = desaKey(kecName, name);
         const stat    = desaStats[statKey];
         // Composite key — HARUS sama persis dengan yang ada di desaVisibleRef
         const compositeKey = `${kecName}:${name}`;

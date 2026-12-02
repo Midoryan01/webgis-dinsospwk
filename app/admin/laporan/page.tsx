@@ -52,6 +52,26 @@ function downloadBlob(blob: Blob, filename: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
+async function fetchWargaList(): Promise<WargaExportItem[]> {
+  const response = await fetch("/api/warga");
+  const data: unknown = await response.json();
+  if (!response.ok) {
+    const message =
+      typeof data === "object" && data !== null && "error" in data
+        ? String(data.error)
+        : "Gagal mengambil data warga.";
+    throw new Error(message);
+  }
+  if (!Array.isArray(data)) throw new Error("Format data warga dari server tidak valid.");
+  return data as WargaExportItem[];
+}
+
+/** Key wilayah: kecamatan saja, atau pasangan kecamatan::desa (agar desa bernama sama tidak tercampur). */
+const regionKey = (kecamatan: unknown, desa?: unknown) =>
+  desa === undefined
+    ? normalizeRegionName(kecamatan)
+    : `${normalizeRegionName(kecamatan)}::${normalizeRegionName(desa)}`;
+
 function ensureFeatureIds(feature: RegionFeature, index: number): RegionFeature {
   const properties = feature.properties ?? {};
   const fid = Number(properties.FID);
@@ -146,18 +166,9 @@ export default function LaporanPage() {
       const filename = `export-pkh-${slugify(regionName)}-${new Date().toISOString().slice(0, 10)}`;
 
       if (format === "excel") {
-        const response = await fetch("/api/warga");
-        const data: unknown = await response.json();
-        if (!response.ok) {
-          const message =
-            typeof data === "object" && data !== null && "error" in data
-              ? String(data.error)
-              : "Gagal mengambil data warga.";
-          throw new Error(message);
-        }
-        if (!Array.isArray(data)) throw new Error("Format data warga dari server tidak valid.");
+        const data = await fetchWargaList();
 
-        const rows = (data as WargaExportItem[]).filter(
+        const rows = data.filter(
           (warga) =>
             (!kecamatan ||
               normalizeRegionName(warga.kecamatan) === normalizeRegionName(kecamatan)) &&
@@ -217,7 +228,22 @@ export default function LaporanPage() {
         throw new Error("Batas wilayah untuk pilihan tersebut tidak ditemukan.");
       }
 
-      const collection: RegionCollection = { ...source, features: filteredFeatures };
+      // TPKH = jumlah warga penerima PKH per poligon (PRD F2, untuk SHP & GeoJSON).
+      // Level desa dicocokkan dengan pasangan kecamatan + desa, level kecamatan dengan nama kecamatan.
+      const isDesaLevel = Boolean(desa);
+      const jumlahPerWilayah = new Map<string, number>();
+      for (const w of await fetchWargaList()) {
+        const key = isDesaLevel ? regionKey(w.kecamatan, w.desa) : regionKey(w.kecamatan);
+        jumlahPerWilayah.set(key, (jumlahPerWilayah.get(key) ?? 0) + 1);
+      }
+      const collection: RegionCollection = {
+        ...source,
+        features: filteredFeatures.map((feature) => {
+          const props = feature.properties ?? {};
+          const key = isDesaLevel ? regionKey(props.WADMKC, props.WADMKD) : regionKey(props.WADMKC);
+          return { ...feature, properties: { ...props, TPKH: jumlahPerWilayah.get(key) ?? 0 } };
+        }),
+      };
       const shapefileName = desa
         ? `desa-${slugify(desa)}`
         : kecamatan

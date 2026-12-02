@@ -95,7 +95,9 @@ export default function AdminDashboard() {
 
         if (mapData.masyarakat) {
           const allWarga: RecentActivity[] = [];
-          Object.entries(mapData.masyarakat).forEach(([desaName, list]: [string, any]) => {
+          Object.entries(mapData.masyarakat).forEach(([key, list]: [string, any]) => {
+            // key = "kecamatan::desa" (PRD F4) → tampilkan nama desanya saja
+            const desaName = key.split("::").pop() ?? key;
             list.forEach((w: any) => {
               allWarga.push({
                 nama: w.nama,

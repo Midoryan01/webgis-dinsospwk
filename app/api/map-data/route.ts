@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { normalizeWilayahName } from "@/app/utils/mapUtils";
+import { desaKey, normalizeWilayahName } from "@/app/utils/mapUtils";
 
 // Helper function to calculate the dominant graduation category with tie-breaker: Tinggi > Sedang > Rendah
 function getDominantCategory(rendah: number, sedang: number, tinggi: number) {
@@ -83,14 +83,15 @@ export async function GET() {
 
         const desaDominant = getDominantCategory(desaTotalRendah, desaTotalSedang, desaTotalTinggi);
 
-        const desaKey = normalizeWilayahName(d.nama);
-        desaStats[desaKey] = {
+        // Key = pasangan kecamatan::desa (PRD F4) — nama desa saja tidak unik.
+        const key = desaKey(kec.nama, d.nama);
+        desaStats[key] = {
           jumlah: d.warga.length,
           kategoriDominan: desaDominant.nama,
           skorDominan: desaDominant.skor,
         };
 
-        masyarakat[desaKey] = d.warga;
+        masyarakat[key] = d.warga;
       }
 
       const kecDominant = getDominantCategory(kecTotalRendah, kecTotalSedang, kecTotalTinggi);

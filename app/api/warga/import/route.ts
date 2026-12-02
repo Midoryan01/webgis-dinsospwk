@@ -1,13 +1,34 @@
-// ⚠️ FILE DEBUG SEMENTARA — JANGAN DIPAKAI DI PRODUCTION ⚠️
-// Tujuan: isolasi apakah hang terjadi di verifyToken() atau di bagian Prisma.
-// Setelah selesai debugging, HAPUS file ini (jangan cuma dikomentari,
-// karena kalau folder ini ke-deploy, siapapun bisa import data tanpa login).
+// app/api/warga/import/route.ts
+// Import massal data warga dari preview Excel (tab Import di Admin › Penerima).
+//
+// Aturan validasi (sama dengan preview di client):
+//  ERROR (seluruh import ditolak 400, baris bermasalah disebutkan):
+//   - Nama kosong.
+//   - PRD F4: pasangan Kecamatan + Desa harus ada di data master wilayah
+//     (app/data/wilayahMaster.json). Kecamatan/desa di luar master tidak dibuat otomatis.
+//  PERINGATAN (tetap disimpan, diberi highlight di tab Daftar):
+//   - Semua komponen PKH kosong/0, Alamat kosong.
+//   - Kategori Graduasi kosong/tidak dikenali → disimpan "" (tidak dihitung di rekap graduasi).
 
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { verifyToken } from "@/lib/auth";
 import { hitungDanSimpanRekapDesa } from "@/lib/rekapGraduasi";
+import { getOrCreateDesaIds } from "@/lib/wilayahDb";
+import { resolveWilayah } from "@/app/utils/wilayah";
+import { desaKey } from "@/app/utils/mapUtils";
 import type { Prisma } from "@prisma/client";
+
+const KATEGORI_VALID = ["Rendah", "Sedang", "Tinggi"];
+
+/** Susun pesan error "N baris ditolak karena ...: #1 NAMA, #2 NAMA, ..." */
+function pesanBarisDitolak(alasan: string, daftar: { baris: number; nama: string; detail?: string }[]) {
+  const contoh = daftar
+    .slice(0, 5)
+    .map(d => `#${d.baris} ${d.nama || "(tanpa nama)"}${d.detail ? ` (${d.detail})` : ""}`)
+    .join(", ");
+  return `${daftar.length} baris ditolak karena ${alasan}: ${contoh}${daftar.length > 5 ? ", ..." : ""}.`;
+}
 
 export async function POST(req: NextRequest) {
   try {
@@ -22,7 +43,6 @@ export async function POST(req: NextRequest) {
 
     const body = await req.json();
     const { wargaList } = body as { wargaList: any[] };
-    console.log(`[IMPORT_DEBUG] Body berhasil di-parse, ${wargaList?.length} baris.`);
 
     if (!Array.isArray(wargaList) || wargaList.length === 0) {
       return NextResponse.json({ error: "Data yang dikirimkan tidak valid atau kosong." }, { status: 400 });
@@ -39,83 +59,48 @@ export async function POST(req: NextRequest) {
       sma: Number(row.sma) || 0,
       disabilitas: Number(row.disabilitas) || 0,
       lansia: Number(row.lansia) || 0,
-      kategoriGraduasi: row.kategoriGraduasi || "Sedang",
+      // Hanya Rendah/Sedang/Tinggi yang diterima; selain itu disimpan kosong (PERINGATAN).
+      kategoriGraduasi: KATEGORI_VALID.includes(String(row.kategoriGraduasi)) ? String(row.kategoriGraduasi) : "",
     }));
 
-    console.log("[IMPORT_DEBUG] Mulai query Kecamatan/Desa...");
-    const namaKecamatanUnik = [...new Set(rows.map((r) => r.kecamatan).filter(Boolean))];
-    const namaDesaUnik = [...new Set(rows.map((r) => r.desa).filter(Boolean))];
-
-    const [kecamatanAda, desaAda] = await Promise.all([
-      prisma.kecamatan.findMany({ where: { nama: { in: namaKecamatanUnik } } }),
-      prisma.desa.findMany({ where: { nama: { in: namaDesaUnik } } }),
-    ]);
-    console.log(`[IMPORT_DEBUG] Ditemukan ${kecamatanAda.length} kecamatan, ${desaAda.length} desa existing.`);
-
-    // Map berbasis lower-case key untuk pencocokan case-insensitive dengan DB
-    const kecamatanMap = new Map<string, number>(
-      kecamatanAda.map((k: { id: number; nama: string }) => [k.nama.toLowerCase().trim(), k.id])
-    );
-    const desaMap = new Map<string, typeof desaAda[number]>(
-      desaAda.map((d: typeof desaAda[number]) => [d.nama.toLowerCase().trim(), d])
-    );
-
-    console.log("[IMPORT_DEBUG] Membuat kecamatan baru (jika ada)...");
-    const kecamatanBaruMap = new Map<string, string>(); // lowerKey -> originalName
-    for (const r of rows) {
-      if (r.kecamatan) {
-        const lower = r.kecamatan.toLowerCase();
-        if (!kecamatanMap.has(lower) && !kecamatanBaruMap.has(lower)) {
-          kecamatanBaruMap.set(lower, r.kecamatan);
-        }
-      }
+    // ── ERROR: nama wajib diisi
+    const barisTanpaNama = rows
+      .map((r, i) => ({ baris: i + 1, nama: r.nama }))
+      .filter(r => !r.nama);
+    if (barisTanpaNama.length > 0) {
+      return NextResponse.json(
+        { error: pesanBarisDitolak("nama kosong", barisTanpaNama) },
+        { status: 400 },
+      );
     }
 
-    if (kecamatanBaruMap.size > 0) {
-      for (const [lowerKey, originalName] of kecamatanBaruMap.entries()) {
-        const created = await prisma.kecamatan.create({ data: { nama: originalName } });
-        kecamatanMap.set(lowerKey, created.id);
+    // ── PRD F4: cocokkan pasangan kecamatan + desa dengan data master
+    const barisWilayahSalah: { baris: number; nama: string; detail: string }[] = [];
+    rows.forEach((r, i) => {
+      const hasil = resolveWilayah(r.kecamatan, r.desa);
+      if (hasil.ok) {
+        r.kecamatan = hasil.kecamatan; // ejaan resmi master
+        r.desa = hasil.desa;
+      } else {
+        barisWilayahSalah.push({ baris: i + 1, nama: r.nama, detail: hasil.error });
       }
-      console.log(`[IMPORT_DEBUG] ${kecamatanBaruMap.size} kecamatan baru dibuat.`);
+    });
+    if (barisWilayahSalah.length > 0) {
+      return NextResponse.json(
+        { error: pesanBarisDitolak("kecamatan/desa tidak cocok dengan data wilayah", barisWilayahSalah) },
+        { status: 400 },
+      );
     }
 
-    console.log("[IMPORT_DEBUG] Membuat desa baru (jika ada)...");
-    const desaBaruMap = new Map<string, { originalName: string; kecamatanName: string }>(); // lowerKey -> info
-    for (const r of rows) {
-      if (r.desa) {
-        const lower = r.desa.toLowerCase();
-        if (!desaMap.has(lower) && !desaBaruMap.has(lower)) {
-          desaBaruMap.set(lower, { originalName: r.desa, kecamatanName: r.kecamatan });
-        }
-      }
-    }
+    // ── Cari / buat Desa per pasangan (kecamatan, desa) → "kec::desa" → desaId
+    const desaIdMap = await getOrCreateDesaIds(rows);
+    const desaIdOf = (r: { kecamatan: string; desa: string }) => desaIdMap.get(desaKey(r.kecamatan, r.desa))!;
 
-    if (desaBaruMap.size > 0) {
-      for (const [lowerKey, { originalName, kecamatanName }] of desaBaruMap.entries()) {
-        const kecId = kecamatanMap.get(kecamatanName.toLowerCase());
-        if (kecId) {
-          const created = await prisma.desa.create({
-            data: { nama: originalName, kecamatanId: kecId },
-          });
-          desaMap.set(lowerKey, created);
-        }
-      }
-      console.log(`[IMPORT_DEBUG] ${desaBaruMap.size} desa baru dibuat.`);
-    }
-
-    console.log("[IMPORT_DEBUG] Query warga existing...");
-    const desaIdTerlibat = [
-      ...new Set(
-        rows
-          .map((r) => desaMap.get(r.desa.toLowerCase())?.id)
-          .filter((id): id is number => id !== undefined)
-      ),
-    ];
+    const desaIdTerlibat = [...new Set(rows.map(desaIdOf))];
     const wargaAda = await prisma.warga.findMany({
       where: { desaId: { in: desaIdTerlibat } },
       select: { id: true, nama: true, alamat: true, desaId: true },
     });
-    console.log(`[IMPORT_DEBUG] Ditemukan ${wargaAda.length} warga existing di desa terkait.`);
 
     const cleanStr = (s: string) =>
       (s || "")
@@ -145,9 +130,7 @@ export async function POST(req: NextRequest) {
     const usedExistingIds = new Set<number>();
 
     for (const row of rows) {
-      const desa = desaMap.get(row.desa.toLowerCase());
-      if (!desa) continue;
-      const desaId = desa.id;
+      const desaId = desaIdOf(row);
       affectedDesaIds.add(desaId);
 
       const exactKey = `${desaId}::${cleanStr(row.nama)}::${cleanStr(row.alamat)}`;
@@ -190,11 +173,9 @@ export async function POST(req: NextRequest) {
         toCreate.push({ nama: row.nama, desaId, ...data });
       }
     }
-    console.log(`[IMPORT_DEBUG] ${toCreate.length} baru, ${toUpdate.length} update. Mulai write...`);
 
     if (toCreate.length > 0) {
       await prisma.warga.createMany({ data: toCreate });
-      console.log("[IMPORT_DEBUG] createMany selesai.");
     }
 
     if (toUpdate.length > 0) {
@@ -202,12 +183,9 @@ export async function POST(req: NextRequest) {
         toUpdate.map((u) => prisma.warga.update({ where: { id: u.id }, data: u.data })),
         { timeout: 30_000 }
       );
-      console.log("[IMPORT_DEBUG] Batch update selesai.");
     }
 
-    console.log("[IMPORT_DEBUG] Mulai hitung rekap...");
     await Promise.all([...affectedDesaIds].map((id) => hitungDanSimpanRekapDesa(id)));
-    console.log("[IMPORT_DEBUG] Rekap selesai. DONE.");
 
     return NextResponse.json({
       success: true,
@@ -216,7 +194,7 @@ export async function POST(req: NextRequest) {
       updated: toUpdate.length,
     });
   } catch (err: any) {
-    console.error("[IMPORT_DEBUG] ERROR:", err);
+    console.error("[WARGA_IMPORT] Error:", err);
     return NextResponse.json({ error: `${err.message || err}` }, { status: 500 });
   }
 }

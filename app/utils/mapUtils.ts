@@ -6,7 +6,15 @@
 import type { MetricType } from "@/app/types";
 
 export function normalizeWilayahName(name: string | undefined): string {
-  return name?.trim().toLowerCase() ?? "";
+  return name?.trim().replace(/\s+/g, " ").toLowerCase() ?? "";
+}
+
+/**
+ * Key unik desa = pasangan kecamatan + desa (PRD F4).
+ * Nama desa saja TIDAK unik (mis. Citalang ada di Kec. Purwakarta & Tegalwaru).
+ */
+export function desaKey(kecamatan: string | undefined, desa: string | undefined): string {
+  return `${normalizeWilayahName(kecamatan)}::${normalizeWilayahName(desa)}`;
 }
 
 /**

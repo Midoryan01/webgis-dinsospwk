@@ -17,11 +17,13 @@ model Kecamatan {
 
 model Desa {
   id            Int                @id @default(autoincrement())
-  nama          String             @unique // Contoh: "Nagri Kidul"
+  nama          String             // Contoh: "Nagri Kidul" — TIDAK unik sendiri (mis. Citalang ada di 2 kecamatan)
   kecamatanId   Int
   kecamatan     Kecamatan          @relation(fields: [kecamatanId], references: [id])
   warga         Warga[]            // Relasi ke tabel Warga
   rekapGraduasi RekapGraduasiDesa? // Relasi 1-1 ke RekapGraduasiDesa
+
+  @@unique([nama, kecamatanId]) // Desa unik per kecamatan (PRD F4)
 }
 
 model Warga {

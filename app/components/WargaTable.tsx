@@ -13,6 +13,8 @@
 
 import { useState, useMemo } from "react";
 import type { Warga } from "@/app/types";
+import { KOMPONEN_COLOR } from "@/app/utils/komponenColors";
+import { masalahWarga, MASALAH_STYLE } from "@/app/utils/masalahWarga";
 
 type SortField = keyof Warga;
 type SortDir   = "asc" | "desc";
@@ -63,6 +65,10 @@ export default function WargaTable({ selectedWilayah, selectedWarga, isCollapsed
   }, [selectedWarga, search, sortBy, sortDir]);
 
   const hasData = selectedWarga.length > 0;
+  const jumlahBermasalah = useMemo(
+    () => selectedWarga.filter(w => masalahWarga(w).length > 0).length,
+    [selectedWarga],
+  );
 
   // ── Sort header cell ────────────────────────────────────────────────────
   const ThSort = ({ field, label, style }: { field: SortField; label: string; style?: React.CSSProperties }) => (
@@ -130,6 +136,17 @@ export default function WargaTable({ selectedWilayah, selectedWarga, isCollapsed
             }}>
               {displayRows.length}
               {displayRows.length !== selectedWarga.length && `/${selectedWarga.length}`}
+            </span>
+          )}
+          {!isCollapsed && jumlahBermasalah > 0 && (
+            <span
+              title="Data belum lengkap (komponen/graduasi/alamat kosong) — baris diberi highlight kuning"
+              style={{
+                flexShrink: 0, fontSize: 10, fontWeight: 700, padding: "2px 7px", borderRadius: 999,
+                background: MASALAH_STYLE.badgeBg, color: MASALAH_STYLE.badgeText,
+              }}
+            >
+              ⚠ {jumlahBermasalah} bermasalah
             </span>
           )}
         </div>
@@ -364,12 +381,19 @@ export default function WargaTable({ selectedWilayah, selectedWarga, isCollapsed
       ? selectedWilayah.replace("Desa/Kel. ", "")
       : "";
 
+    // Data bermasalah (komponen/graduasi/alamat kosong) → highlight kuning
+    const masalah = masalahWarga(w);
+
     return (
       <tr
         key={`${w.nama}-${i}`}
+        title={masalah.length > 0 ? `Data bermasalah: ${masalah.join(", ")}` : undefined}
         style={{
+          boxShadow: masalah.length > 0 ? MASALAH_STYLE.rowEdge : undefined,
           background:
-            i % 2 === 0
+            masalah.length > 0
+              ? MASALAH_STYLE.rowBg
+              : i % 2 === 0
               ? "var(--map-panel-row-even,#fff)"
               : "var(--map-panel-row-odd,#f7f9fc)",
         }}
@@ -396,6 +420,22 @@ export default function WargaTable({ selectedWilayah, selectedWarga, isCollapsed
           >
             {w.nama}
           </div>
+          {masalah.length > 0 && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 3, marginTop: 3 }}>
+              {masalah.map(m => (
+                <span
+                  key={m}
+                  style={{
+                    fontSize: 9.5, fontWeight: 700, padding: "1px 5px", borderRadius: 4,
+                    background: MASALAH_STYLE.badgeBg, color: MASALAH_STYLE.badgeText,
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  ⚠ {m}
+                </span>
+              ))}
+            </div>
+          )}
         </td>
 
         {/* ALAMAT */}
@@ -416,7 +456,7 @@ export default function WargaTable({ selectedWilayah, selectedWarga, isCollapsed
             fontWeight: w.aud > 0 ? 700 : 400,
             color:
               w.aud > 0
-                ? "#16a34a"
+                ? KOMPONEN_COLOR.aud
                 : "var(--map-panel-text,#0d1f33)",
           }}
         >
@@ -431,7 +471,7 @@ export default function WargaTable({ selectedWilayah, selectedWarga, isCollapsed
             fontWeight: w.sd > 0 ? 700 : 400,
             color:
               w.sd > 0
-                ? "#16a34a"
+                ? KOMPONEN_COLOR.sd
                 : "var(--map-panel-text,#0d1f33)",
           }}
         >
@@ -446,7 +486,7 @@ export default function WargaTable({ selectedWilayah, selectedWarga, isCollapsed
             fontWeight: w.smp > 0 ? 700 : 400,
             color:
               w.smp > 0
-                ? "#e6a90d"
+                ? KOMPONEN_COLOR.smp
                 : "var(--map-panel-text,#0d1f33)",
           }}
         >
@@ -461,7 +501,7 @@ export default function WargaTable({ selectedWilayah, selectedWarga, isCollapsed
             fontWeight: w.sma > 0 ? 700 : 400,
             color:
               w.sma > 0
-                ? "#dc2626"
+                ? KOMPONEN_COLOR.sma
                 : "var(--map-panel-text,#0d1f33)",
           }}
         >
@@ -476,7 +516,7 @@ export default function WargaTable({ selectedWilayah, selectedWarga, isCollapsed
             fontWeight: w.disabilitas > 0 ? 700 : 400,
             color:
               w.disabilitas > 0
-                ? "#e6a90d"
+                ? KOMPONEN_COLOR.disabilitas
                 : "var(--map-panel-text,#0d1f33)",
           }}
         >
@@ -491,7 +531,7 @@ export default function WargaTable({ selectedWilayah, selectedWarga, isCollapsed
             fontWeight: w.lansia > 0 ? 700 : 400,
             color:
               w.lansia > 0
-                ? "#dc2626"
+                ? KOMPONEN_COLOR.lansia
                 : "var(--map-panel-text,#0d1f33)",
           }}
         >
